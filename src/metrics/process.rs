@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use sysinfo::System;
 
@@ -19,7 +19,7 @@ pub fn collect(sys: &System, top_n: usize, sink: &mut MetricSink) {
         .filter(|p| p.thread_kind().is_none())
     {
         process_count += 1;
-        let name = process.name().to_string_lossy().into_owned();
+        let name = label_name(&process.name().to_string_lossy(), process.exe());
         *cpu_by_name.entry(name.clone()).or_default() += process.cpu_usage() as f64;
         *mem_by_name.entry(name).or_default() += process.memory();
     }
@@ -75,6 +75,22 @@ pub fn collect(sys: &System, top_n: usize, sink: &mut MetricSink) {
     }
 }
 
+/// Names that runtimes give to the main thread. On Linux the main thread's name
+/// is the process name, so a runtime that renames it hides the program behind a
+/// name that many unrelated processes share.
+const GENERIC_THREAD_NAMES: &[&str] = &["MainThread"];
+
+/// Returns the `process` label: the kernel's process name, or the executable's
+/// file name when the process name is a generic thread name.
+fn label_name(name: &str, exe: Option<&Path>) -> String {
+    if GENERIC_THREAD_NAMES.contains(&name)
+        && let Some(file_name) = exe.and_then(Path::file_name)
+    {
+        return file_name.to_string_lossy().into_owned();
+    }
+    name.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use sysinfo::{ProcessRefreshKind, System};
@@ -90,6 +106,23 @@ mod tests {
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
         sys
+    }
+
+    #[test]
+    fn test_label_name_keeps_process_name() {
+        let exe = Path::new("/usr/bin/python3.14");
+        assert_eq!(label_name("firewalld", Some(exe)), "firewalld");
+    }
+
+    #[test]
+    fn test_label_name_replaces_generic_thread_name_with_exe() {
+        let exe = Path::new("/usr/bin/python3.14");
+        assert_eq!(label_name("MainThread", Some(exe)), "python3.14");
+    }
+
+    #[test]
+    fn test_label_name_keeps_generic_thread_name_without_exe() {
+        assert_eq!(label_name("MainThread", None), "MainThread");
     }
 
     #[test]

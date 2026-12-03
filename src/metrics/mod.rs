@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use prometheus_remote_write::{LABEL_NAME, Label, Sample, TimeSeries};
 use sysinfo::{
     Components, Disks, MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, Networks,
-    ProcessRefreshKind, System,
+    ProcessRefreshKind, System, UpdateKind,
 };
 
 /// Accumulates timeseries for one collection cycle, stamping every metric
@@ -124,7 +124,10 @@ impl SystemSources {
             ProcessRefreshKind::nothing()
                 .with_disk_usage()
                 .with_cpu()
-                .with_memory(),
+                .with_memory()
+                // Read once per process: names the process when its name is a
+                // generic thread name (see `process::label_name`).
+                .with_exe(UpdateKind::OnlyIfNotSet),
         );
         self.disks.refresh(true);
         self.networks.refresh(true);
