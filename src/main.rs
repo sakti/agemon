@@ -14,7 +14,7 @@ use sysinfo::System;
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use metrics::SystemSources;
+use metrics::MetricsCollector;
 use push::PushClient;
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -109,7 +109,7 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let mut sources = SystemSources::new()
+    let mut collector = MetricsCollector::new()
         .into_diagnostic()
         .wrap_err("failed to initialize system metric sources")?;
     let mut client = PushClient::new(
@@ -128,7 +128,7 @@ fn main() -> Result<()> {
                 .clone()
                 .or_else(|| System::host_name().ok())
                 .unwrap_or_else(|| "unknown".to_string());
-            let timeseries = metrics::collect_metrics(&mut sources, &hostname, args.top_processes);
+            let timeseries = collector.collect(&hostname, args.top_processes);
             info!("collected {} metrics", timeseries.len());
             client.push(timeseries)
         },

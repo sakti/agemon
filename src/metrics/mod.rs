@@ -86,8 +86,8 @@ impl<'a> MetricSink<'a> {
     }
 }
 
-/// Owns the sysinfo handles and knows how to refresh them between collections.
-pub struct SystemSources {
+/// Collects host metrics, retaining the source handles and refresh timing across samples.
+pub struct MetricsCollector {
     sys: System,
     disks: Disks,
     networks: Networks,
@@ -95,7 +95,7 @@ pub struct SystemSources {
     last_refresh: Instant,
 }
 
-impl SystemSources {
+impl MetricsCollector {
     /// Creates the handles and performs the initial refresh. Blocks for
     /// `MINIMUM_CPU_UPDATE_INTERVAL` so the first collection's CPU usage is
     /// computed over a valid window instead of reading as 0.
@@ -138,39 +138,35 @@ impl SystemSources {
         self.last_refresh = now;
         elapsed
     }
-}
 
-pub fn collect_metrics(
-    sources: &mut SystemSources,
-    hostname: &str,
-    top_processes: usize,
-) -> Vec<TimeSeries> {
-    let timestamp: i64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    pub fn collect(&mut self, hostname: &str, top_processes: usize) -> Vec<TimeSeries> {
+        let timestamp: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
 
-    let elapsed = sources.refresh();
+        let elapsed = self.refresh();
 
-    let mut sink = MetricSink::new(timestamp, hostname);
+        let mut sink = MetricSink::new(timestamp, hostname);
 
-    cpu::collect(&sources.sys, &mut sink);
-    memory::collect(&sources.sys, &mut sink);
-    disk::collect(&sources.disks, &mut sink);
-    disk::collect_io(&sources.sys, elapsed, &mut sink);
-    #[cfg(target_os = "linux")]
-    disk::collect_diskstats(&mut sink);
-    network::collect(&sources.networks, &mut sink);
-    temperature::collect(&sources.components, &mut sink);
-    system::collect(&mut sink);
-    #[cfg(target_os = "linux")]
-    procfs::collect(&mut sink);
+        cpu::collect(&self.sys, &mut sink);
+        memory::collect(&self.sys, &mut sink);
+        disk::collect(&self.disks, &mut sink);
+        disk::collect_io(&self.sys, elapsed, &mut sink);
+        #[cfg(target_os = "linux")]
+        disk::collect_diskstats(&mut sink);
+        network::collect(&self.networks, &mut sink);
+        temperature::collect(&self.components, &mut sink);
+        system::collect(&mut sink);
+        #[cfg(target_os = "linux")]
+        procfs::collect(&mut sink);
 
-    if top_processes > 0 {
-        process::collect(&sources.sys, top_processes, &mut sink);
+        if top_processes > 0 {
+            process::collect(&self.sys, top_processes, &mut sink);
+        }
+
+        sink.into_series()
     }
-
-    sink.into_series()
 }
 
 #[cfg(test)]
@@ -261,15 +257,15 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_returns_nonempty() {
-        let mut sources = SystemSources::new().unwrap();
-        let timeseries = collect_metrics(&mut sources, "testhost", 10);
+        let mut collector = MetricsCollector::new().unwrap();
+        let timeseries = collector.collect("testhost", 10);
         assert!(!timeseries.is_empty());
     }
 
     #[test]
     fn test_collect_metrics_all_have_hostname() {
-        let mut sources = SystemSources::new().unwrap();
-        let timeseries = collect_metrics(&mut sources, "testhost", 0);
+        let mut collector = MetricsCollector::new().unwrap();
+        let timeseries = collector.collect("testhost", 0);
         for ts in &timeseries {
             assert!(
                 ts.labels.iter().any(|l| l.name == "hostname"),
@@ -281,8 +277,8 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_all_have_name() {
-        let mut sources = SystemSources::new().unwrap();
-        let timeseries = collect_metrics(&mut sources, "testhost", 0);
+        let mut collector = MetricsCollector::new().unwrap();
+        let timeseries = collector.collect("testhost", 0);
         for ts in &timeseries {
             assert!(
                 ts.labels.iter().any(|l| l.name == LABEL_NAME),
@@ -294,8 +290,8 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_with_processes_disabled() {
-        let mut sources = SystemSources::new().unwrap();
-        let timeseries = collect_metrics(&mut sources, "testhost", 0);
+        let mut collector = MetricsCollector::new().unwrap();
+        let timeseries = collector.collect("testhost", 0);
         let process_metrics = find_metric(&timeseries, "agemon_process_cpu_usage_percent");
         assert!(process_metrics.is_empty());
     }
