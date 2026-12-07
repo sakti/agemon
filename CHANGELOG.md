@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/sakti/agemon/compare/v0.1.0...v0.1.1) - 2026-12-07
+
+### Added
+
+- package Linux releases for Debian and Ubuntu
+
+### Other
+
+- Use host build tools and a dedicated musl target compiler
+- Compile native Rust dependencies in the musl build environment
+- Build Debian packages with the Nix flake
+
 ## [0.1.0](https://github.com/sakti/agemon/releases/tag/v0.1.0) - 2026-12-07
 
 ### Added
