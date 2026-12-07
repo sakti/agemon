@@ -78,7 +78,11 @@
     mkStaticBin = system: let
       overlays = [(import rust-overlay)];
       pkgs = import nixpkgs {inherit system overlays;};
-      muslPkgs = pkgs.pkgsMusl;
+      crossPkgs =
+        if system == "x86_64-linux"
+        then pkgs.pkgsCross.musl64
+        else pkgs.pkgsCross.aarch64-multiplatform-musl;
+      targetCC = "${crossPkgs.stdenv.cc}/bin/${crossPkgs.stdenv.cc.targetPrefix}cc";
 
       rustTargetTriple =
         if system == "x86_64-linux"
@@ -88,22 +92,17 @@
       rustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         targets = [rustTargetTriple];
       };
-      craneLib = (crane.mkLib muslPkgs).overrideToolchain rustToolchain;
+      craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
       src = craneLib.cleanCargoSource ./.;
 
-      commonArgs =
-        {
-          inherit src;
-          inherit (craneLib.crateNameFromCargoToml {inherit src;}) pname version;
-          CARGO_BUILD_TARGET = rustTargetTriple;
-          "CC_${builtins.replaceStrings ["-"] ["_"] rustTargetTriple}" = "${muslPkgs.stdenv.cc}/bin/cc";
-        }
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslPkgs.stdenv.cc}/bin/cc";
-        }
-        // pkgs.lib.optionalAttrs (system == "aarch64-linux") {
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${muslPkgs.stdenv.cc}/bin/cc";
-        };
+      targetEnv = builtins.replaceStrings ["-"] ["_"] rustTargetTriple;
+      commonArgs = {
+        inherit src;
+        inherit (craneLib.crateNameFromCargoToml {inherit src;}) pname version;
+        CARGO_BUILD_TARGET = rustTargetTriple;
+        "CC_${targetEnv}" = targetCC;
+        "CARGO_TARGET_${pkgs.lib.toUpper targetEnv}_LINKER" = targetCC;
+      };
 
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
     in
