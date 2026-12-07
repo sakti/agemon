@@ -88,7 +88,7 @@
       rustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         targets = [rustTargetTriple];
       };
-      craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+      craneLib = (crane.mkLib muslPkgs).overrideToolchain rustToolchain;
       src = craneLib.cleanCargoSource ./.;
 
       commonArgs =
@@ -96,7 +96,7 @@
           inherit src;
           inherit (craneLib.crateNameFromCargoToml {inherit src;}) pname version;
           CARGO_BUILD_TARGET = rustTargetTriple;
-          nativeBuildInputs = [muslPkgs.stdenv.cc];
+          "CC_${builtins.replaceStrings ["-"] ["_"] rustTargetTriple}" = "${muslPkgs.stdenv.cc}/bin/cc";
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslPkgs.stdenv.cc}/bin/cc";
