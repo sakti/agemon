@@ -148,6 +148,54 @@ All metrics include a `hostname` label.
 
 ## Installation
 
+### Linux release tarball
+
+From [GitHub Releases](https://github.com/sakti/agemon/releases), download
+`SHA256SUMS` and the Linux tarball matching `uname -m` (`x86_64` or
+`aarch64`). In a directory containing just those downloads, run:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf agemon-*.tar.gz
+cd agemon-*-unknown-linux-musl
+sudo install -m 0755 agemon /usr/local/bin/agemon
+```
+
+On a systemd host, install the service and initialize its configuration:
+
+```sh
+sudo install -m 0644 agemon.service /etc/systemd/system/agemon.service
+sudo install -d /etc/agemon
+sudo test -e /etc/agemon/agemon.env || sudo install -m 0600 agemon.env.example /etc/agemon/agemon.env
+sudoedit /etc/agemon/agemon.env
+```
+
+Set `AGEMON_REMOTE_WRITE_URL` to the receiver's full write URL. For
+self-hosted Prometheus, enable `--web.enable-remote-write-receiver` on
+the server and use the path `/api/v1/write`.
+
+For Basic authentication, use HTTPS, set `AGEMON_REMOTE_WRITE_USERNAME`
+in the env file, and store the raw password in a root-owned mode-0600
+file at `/etc/agemon/password`. On systemd 247 or newer, add this drop-in
+with `sudo systemctl edit agemon`:
+
+```ini
+[Service]
+LoadCredential=remote-write-password:/etc/agemon/password
+Environment="AGEMON_REMOTE_WRITE_PASSWORD_FILE=%d/remote-write-password"
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now agemon
+sudo journalctl -u agemon -n 30
+```
+
+Query `agemon_info` on the receiver to verify delivery. Restart the service
+after changing credentials, configuration, or the binary. On other init
+systems, configure the supervisor to run `/usr/local/bin/agemon` with the
+same environment variables.
+
 ### Using Cargo
 
 ```bash
@@ -302,6 +350,16 @@ Import `grafana-dashboard.json` into Grafana for a pre-built dashboard with:
 - Temperature sensors
 
 The dashboard includes variables for datasource and hostname filtering.
+
+## Releasing
+
+Pushes to `main` let release-plz open or update a release PR with the
+Cargo version and changelog. Enable **Allow GitHub Actions to create and
+approve pull requests** in the repository's Actions settings. Review and
+merge the release PR to create the matching `v<version>` tag. The workflow
+then builds both Linux tarballs and publishes them with checksums on
+GitHub Releases. If packaging fails after tagging, run **Linux release**
+manually from Actions with the existing tag.
 
 ## Development
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=AgeMon host metrics agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/agemon/agemon.env
+ExecStart=/usr/local/bin/agemon
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

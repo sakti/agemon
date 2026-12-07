@@ -1,0 +1,84 @@
+name: Linux release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to package
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Check release version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$RELEASE_TAG" = "v$version"
+      - name: Build and test on native Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools cmake
+          rustup update stable
+          rustup target add --toolchain stable "$TARGET"
+          export CC=musl-gcc
+          cargo +stable test --locked --release --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+      - name: Verify and package
+        run: |
+          binary="target/$TARGET/release/agemon"
+          readelf -l -d "$binary" > elf.txt
+          if grep -Eq 'INTERP|\(NEEDED\)' elf.txt; then exit 1; fi
+          "$binary" --version
+          bundle="agemon-$RELEASE_TAG-$TARGET"
+          mkdir -p "dist/$bundle"
+          cp "$binary" packaging/linux/* "dist/$bundle/"
+          tar -C dist -czf "dist/$bundle.tar.gz" "$bundle"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz SHA256SUMS
