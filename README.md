@@ -150,6 +150,9 @@ All metrics include a `hostname` label.
 
 ### Debian and Ubuntu
 
+To build the package from source on x86-64 or ARM64 Linux with Nix, run
+`nix build .#deb`. The installable package is in `result/*.deb`.
+
 Download the `.deb` matching `dpkg --print-architecture` (`amd64` or
 `arm64`) and `SHA256SUMS` from [GitHub Releases](https://github.com/sakti/agemon/releases).
 In a directory containing those two files, run:

@@ -75,7 +75,7 @@
       fmt = craneLib.cargoFmt {inherit src;};
     };
 
-    mkDockerImage = system: let
+    mkStaticBin = system: let
       overlays = [(import rust-overlay)];
       pkgs = import nixpkgs {inherit system overlays;};
       muslPkgs = pkgs.pkgsMusl;
@@ -106,11 +106,16 @@
         };
 
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-      staticBin = craneLib.buildPackage (commonArgs
+    in
+      craneLib.buildPackage (commonArgs
         // {
           inherit cargoArtifacts;
           doCheck = false;
         });
+
+    mkDockerImage = system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      staticBin = mkStaticBin system;
     in
       pkgs.dockerTools.buildLayeredImage {
         name = "agemon";
@@ -131,6 +136,37 @@
       }
       // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
         docker = mkDockerImage system;
+        deb = let
+          pkgs = nixpkgs.legacyPackages.${system};
+          binary = mkStaticBin system;
+          version = builtins.replaceStrings ["-"] ["~"] binary.version;
+          arch = {
+            x86_64-linux = "amd64";
+            aarch64-linux = "arm64";
+          }.${system};
+        in
+          pkgs.runCommand "agemon-${binary.version}-${arch}-deb" {
+            nativeBuildInputs = [pkgs.dpkg pkgs.binutils];
+          } ''
+            install -Dm755 ${binary}/bin/agemon pkg/usr/bin/agemon
+            readelf -l -d pkg/usr/bin/agemon > elf.txt
+            if grep -Eq 'INTERP|\(NEEDED\)' elf.txt; then exit 1; fi
+            install -Dm600 ${./packaging/linux/agemon.env.example} pkg/etc/agemon/agemon.env
+            install -Dm644 ${./packaging/linux/agemon.service} pkg/usr/lib/systemd/system/agemon.service
+            substituteInPlace pkg/usr/lib/systemd/system/agemon.service \
+              --replace-fail /usr/local/bin/agemon /usr/bin/agemon
+            mkdir -p pkg/DEBIAN "$out"
+            cp ${./packaging/debian/control} pkg/DEBIAN/control
+            chmod u+w pkg/DEBIAN/control
+            echo 'Version: ${version}' >> pkg/DEBIAN/control
+            echo 'Architecture: ${arch}' >> pkg/DEBIAN/control
+            echo /etc/agemon/agemon.env > pkg/DEBIAN/conffiles
+            install -m755 ${./packaging/debian/prerm} pkg/DEBIAN/prerm
+            install -m755 ${./packaging/debian/reload-systemd} pkg/DEBIAN/postinst
+            install -m755 ${./packaging/debian/reload-systemd} pkg/DEBIAN/postrm
+            export SOURCE_DATE_EPOCH=1
+            dpkg-deb --root-owner-group --build pkg "$out/agemon_${version}_${arch}.deb"
+          '';
       });
 
     checks = forAllSystems mkChecks;
