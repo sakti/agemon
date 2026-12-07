@@ -43,7 +43,7 @@ jobs:
       - name: Build and test on native Linux
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools cmake
+          sudo apt-get install -y musl-tools cmake debhelper devscripts
           rustup update stable
           rustup target add --toolchain stable "$TARGET"
           export CC=musl-gcc
@@ -59,10 +59,30 @@ jobs:
           mkdir -p "dist/$bundle"
           cp "$binary" packaging/linux/* "dist/$bundle/"
           tar -C dist -czf "dist/$bundle.tar.gz" "$bundle"
+      - name: Build and verify Debian package
+        run: |
+          version=${RELEASE_TAG#v}
+          deb_version=${version/-/\~}
+          mkdir -p dist/deb-build
+          cp -R packaging/debian dist/deb-build/
+          cp "target/$TARGET/release/agemon" packaging/linux/agemon.env.example dist/deb-build/
+          sed 's|/usr/local/bin/agemon|/usr/bin/agemon|' packaging/linux/agemon.service > dist/deb-build/debian/agemon.service
+          cd dist/deb-build
+          export DEBFULLNAME='AgeMon maintainers' DEBEMAIL='sakti@users.noreply.github.com'
+          dch --create --package agemon --newversion "$deb_version" --distribution unstable "Package AgeMon $version."
+          dpkg-buildpackage --build=binary --no-sign
+          deb="../agemon_${deb_version}_$(dpkg --print-architecture).deb"
+          sudo dpkg -i "$deb"
+          /usr/bin/agemon --version
+          cmp agemon /usr/bin/agemon
+          dpkg-query -W -f='${Conffiles}' agemon | grep -F /etc/agemon/agemon.env
+          systemctl cat agemon | grep -Fx 'ExecStart=/usr/bin/agemon'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
           if-no-files-found: error
 
   publish:
@@ -80,5 +100,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz SHA256SUMS
+          sha256sum *.tar.gz *.deb > SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.deb SHA256SUMS

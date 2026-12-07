@@ -148,6 +148,23 @@ All metrics include a `hostname` label.
 
 ## Installation
 
+### Debian and Ubuntu
+
+Download the `.deb` matching `dpkg --print-architecture` (`amd64` or
+`arm64`) and `SHA256SUMS` from [GitHub Releases](https://github.com/sakti/agemon/releases).
+In a directory containing those two files, run:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+sudo apt install ./agemon_*.deb
+sudoedit /etc/agemon/agemon.env
+sudo systemctl enable --now agemon
+```
+
+Set the endpoint and any credentials as described below before starting.
+Upgrades preserve local configuration. Restart an active service after
+upgrading to load the new binary.
+
 ### Linux release tarball
 
 From [GitHub Releases](https://github.com/sakti/agemon/releases), download
@@ -357,7 +374,7 @@ Pushes to `main` let release-plz open or update a release PR with the
 Cargo version and changelog. Enable **Allow GitHub Actions to create and
 approve pull requests** in the repository's Actions settings. Review and
 merge the release PR to create the matching `v<version>` tag. The workflow
-then builds both Linux tarballs and publishes them with checksums on
+then builds both Linux tarballs and Debian packages and publishes them with checksums on
 GitHub Releases. If packaging fails after tagging, run **Linux release**
 manually from Actions with the existing tag.
 

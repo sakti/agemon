@@ -1,0 +1,14 @@
+Source: agemon
+Section: admin
+Priority: optional
+Maintainer: AgeMon maintainers <sakti@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/sakti/agemon
+
+Package: agemon
+Architecture: any
+Depends: ${misc:Depends}, ca-certificates
+Description: Host metrics agent for Prometheus remote write
+ Collects Linux host metrics and pushes them to a Prometheus remote-write receiver.
