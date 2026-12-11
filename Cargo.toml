@@ -1,6 +1,6 @@
 [package]
 name = "agemon"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Lightweight agent that collects system metrics and pushes them to Prometheus via remote write"

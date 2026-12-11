@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/sakti/agemon/compare/v0.1.1...v0.1.2) - 2026-12-11
+
+### Fixed
+
+- bound in-flight push and shutdown flush to a 5s shutdown budget
+- address code review findings across metrics, push, shutdown, and Nix modules
+- harden push retries, add AGEMON_INTERVAL, self-metrics, and graceful shutdown
+- sort remote write labels, deduplicate series, and optimize collectors
+
+### Other
+
+- encapsulate shutdown flush logic inside PushQueue
+- add Apache-2.0 license
+- harden packaging, add NixOS/macOS modules, release profile, and CI checks
+
 ## [0.1.1](https://github.com/sakti/agemon/compare/v0.1.0...v0.1.1) - 2026-12-07
 
 ### Added
