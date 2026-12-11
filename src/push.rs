@@ -232,6 +232,47 @@ impl PushQueue {
         }
         Ok(())
     }
+
+    /// Attempts a best-effort flush of remaining queued blocks before process exit,
+    /// strictly bounded by `deadline`.
+    fn flush_on_shutdown(
+        &mut self,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        jitter: impl FnMut(Duration) -> Duration,
+        send: impl FnMut(&[u8]) -> SendOutcome,
+    ) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let current = now();
+        if current >= deadline {
+            warn!(
+                "shutdown budget exhausted; exiting with {} queued block(s) ({} bytes)",
+                self.blocks.len(),
+                self.bytes
+            );
+            return;
+        }
+        if self.is_backed_off(current) {
+            warn!(
+                "exiting with {} queued block(s) ({} bytes); remote storage is in retry backoff",
+                self.blocks.len(),
+                self.bytes
+            );
+            return;
+        }
+
+        if let Err(err) = self.flush(now, jitter, send) {
+            warn!("shutdown flush failed: {err}");
+        } else if !self.blocks.is_empty() {
+            warn!(
+                "exiting with {} queued block(s) ({} bytes) still remaining",
+                self.blocks.len(),
+                self.bytes
+            );
+        }
+    }
 }
 
 /// Adds up to 25% positive jitter to `base` using wall-clock nanoseconds to
@@ -346,26 +387,6 @@ impl PushClient {
     /// Skips network I/O if retry backoff is currently active or `deadline` has
     /// already passed so shutdown never stalls past the stop timeout.
     pub fn flush_on_shutdown(&mut self, deadline: Instant) {
-        if self.queue.blocks.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            warn!(
-                "shutdown budget exhausted; exiting with {} queued block(s) ({} bytes)",
-                self.queue.blocks.len(),
-                self.queue.bytes
-            );
-            return;
-        }
-        if self.queue.is_backed_off(Instant::now()) {
-            warn!(
-                "exiting with {} queued block(s) ({} bytes); remote storage is in retry backoff",
-                self.queue.blocks.len(),
-                self.queue.bytes
-            );
-            return;
-        }
-
         let Self {
             client,
             url,
@@ -373,7 +394,7 @@ impl PushClient {
             timeout,
             queue,
         } = self;
-        if let Err(err) = queue.flush(Instant::now, apply_jitter, |block| {
+        queue.flush_on_shutdown(deadline, Instant::now, apply_jitter, |block| {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return SendOutcome::Aborted;
@@ -386,15 +407,7 @@ impl PushClient {
                 (*timeout).min(remaining),
                 &mut || Some(deadline),
             )
-        }) {
-            warn!("shutdown flush failed: {err}");
-        } else if !queue.blocks.is_empty() {
-            warn!(
-                "exiting with {} queued block(s) ({} bytes) still remaining",
-                queue.blocks.len(),
-                queue.bytes
-            );
-        }
+        });
     }
 }
 
