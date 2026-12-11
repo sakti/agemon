@@ -1,29 +1,57 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use sysinfo::Components;
 
 use super::MetricSink;
 
-/// Returns `label` if unused, or appends ` #2`, ` #3`, ... until unique so
-/// multiple sensors sharing a label do not produce duplicate time series.
-fn unique_sensor_label<'a>(label: &'a str, used: &mut HashSet<String>) -> Cow<'a, str> {
-    if used.insert(label.to_owned()) {
-        return Cow::Borrowed(label);
+/// Builds stable, unique `sensor` labels for a slice of `(label, id)` pairs.
+///
+/// Unique labels are kept as-is. When multiple sensors share the same label,
+/// each one is qualified with its hardware `id` when available so series do
+/// not swap sensors if enumeration order changes; a numeric suffix is used
+/// only as a fallback when no distinct `id` is available.
+fn disambiguate_sensor_labels<'a>(items: &[(&'a str, Option<&'a str>)]) -> Vec<Cow<'a, str>> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (label, _) in items {
+        *counts.entry(label).or_default() += 1;
     }
-    let mut index = 2usize;
-    loop {
-        let candidate = format!("{label} #{index}");
-        if used.insert(candidate.clone()) {
-            return Cow::Owned(candidate);
-        }
-        index += 1;
-    }
+
+    let mut used = HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .map(|(label, id)| {
+            let base: Cow<'a, str> = if counts.get(label).copied().unwrap_or(0) > 1 {
+                match id.filter(|id| !id.is_empty()) {
+                    Some(id) => Cow::Owned(format!("{label} ({id})")),
+                    None => Cow::Borrowed(*label),
+                }
+            } else {
+                Cow::Borrowed(*label)
+            };
+
+            if used.insert(base.as_ref().to_owned()) {
+                return base;
+            }
+            let mut index = 2usize;
+            loop {
+                let candidate = format!("{base} #{index}");
+                if used.insert(candidate.clone()) {
+                    return Cow::Owned(candidate);
+                }
+                index += 1;
+            }
+        })
+        .collect()
 }
 
 pub fn collect(components: &Components, sink: &mut MetricSink) {
-    let mut used_labels = HashSet::new();
-    for component in components {
-        let sensor = unique_sensor_label(component.label(), &mut used_labels);
+    let descriptors: Vec<_> = components.iter().map(|c| (c.label(), c.id())).collect();
+    let sensor_labels = disambiguate_sensor_labels(&descriptors);
+
+    for (component, sensor) in components.iter().zip(sensor_labels.iter()) {
         let labels = [("sensor", sensor.as_ref())];
 
         if let Some(temp) = component.temperature() {
@@ -52,12 +80,44 @@ mod tests {
     use crate::metrics::get_label_value;
 
     #[test]
-    fn test_unique_sensor_label_disambiguates_duplicates() {
-        let mut used = HashSet::new();
-        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite");
-        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite #2");
-        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite #3");
-        assert_eq!(unique_sensor_label("CPU", &mut used), "CPU");
+    fn test_disambiguate_uses_id_stably_across_order_changes() {
+        let forward = disambiguate_sensor_labels(&[
+            ("Composite", Some("hwmon0_temp1")),
+            ("Composite", Some("hwmon1_temp1")),
+            ("CPU", Some("hwmon2_temp1")),
+        ]);
+        let reversed = disambiguate_sensor_labels(&[
+            ("Composite", Some("hwmon1_temp1")),
+            ("Composite", Some("hwmon0_temp1")),
+            ("CPU", Some("hwmon2_temp1")),
+        ]);
+
+        assert_eq!(
+            forward,
+            [
+                "Composite (hwmon0_temp1)",
+                "Composite (hwmon1_temp1)",
+                "CPU",
+            ]
+        );
+        assert_eq!(
+            reversed,
+            [
+                "Composite (hwmon1_temp1)",
+                "Composite (hwmon0_temp1)",
+                "CPU",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_disambiguate_falls_back_to_numeric_suffix_without_id() {
+        let labels = disambiguate_sensor_labels(&[
+            ("Composite", None),
+            ("Composite", None),
+            ("Composite", None),
+        ]);
+        assert_eq!(labels, ["Composite", "Composite #2", "Composite #3"]);
     }
 
     #[test]

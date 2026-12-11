@@ -179,12 +179,14 @@
       cfg = config.services.agemon;
       args =
         [
-          "--interval"
-          (toString cfg.interval)
           "--remote-write-url"
           cfg.remoteWriteUrl
           "--top-processes"
           (toString cfg.topProcesses)
+        ]
+        ++ lib.optionals (cfg.interval != null) [
+          "--interval"
+          (toString cfg.interval)
         ]
         ++ lib.optionals (cfg.username != null) [
           "--username"
@@ -217,9 +219,9 @@
         };
 
         interval = lib.mkOption {
-          type = lib.types.ints.positive;
-          default = 15;
-          description = "Interval between metric collections in seconds.";
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Interval between metric collections in seconds. Default is the agemon default (or AGEMON_INTERVAL from environmentFile).";
         };
 
         remoteWriteUrl = lib.mkOption {
@@ -323,12 +325,14 @@
       cfg = config.services.agemon;
       args =
         [
-          "--interval"
-          (toString cfg.interval)
           "--remote-write-url"
           cfg.remoteWriteUrl
           "--top-processes"
           (toString cfg.topProcesses)
+        ]
+        ++ lib.optionals (cfg.interval != null) [
+          "--interval"
+          (toString cfg.interval)
         ]
         ++ lib.optionals (cfg.username != null) [
           "--username"
@@ -361,9 +365,9 @@
         };
 
         interval = lib.mkOption {
-          type = lib.types.ints.positive;
-          default = 15;
-          description = "Interval between metric collections in seconds.";
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Interval between metric collections in seconds. Default is the agemon default (or AGEMON_INTERVAL from environmentFile).";
         };
 
         remoteWriteUrl = lib.mkOption {

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::Read,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,7 +17,10 @@ use reqwest::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{USER_AGENT, metrics::MetricSink};
+use crate::{
+    USER_AGENT,
+    metrics::{MetricSink, unix_timestamp},
+};
 
 /// First delay before a failed block is sent again. The delay doubles on each
 /// consecutive failure, up to `RETRY_MAX_INTERVAL` (same defaults as vmagent).
@@ -30,6 +33,12 @@ const BODY_LOG_LIMIT: usize = 512;
 /// Maximum number of queued blocks processed in a single flush cycle so
 /// draining a large backlog does not starve subsequent metric collections.
 const MAX_BLOCKS_PER_FLUSH: usize = 32;
+
+/// Credentials for HTTP Basic authentication.
+pub struct BasicAuth<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+}
 
 /// Result of one attempt to send a block.
 #[derive(Debug)]
@@ -57,6 +66,9 @@ struct PushQueue {
     next_attempt: Option<Instant>,
     dropped_blocks: u64,
     failed_pushes: u64,
+    last_success_timestamp_secs: Option<f64>,
+    backlog_active: bool,
+    backlog_drained: usize,
 }
 
 impl PushQueue {
@@ -69,6 +81,9 @@ impl PushQueue {
             next_attempt: None,
             dropped_blocks: 0,
             failed_pushes: 0,
+            last_success_timestamp_secs: None,
+            backlog_active: false,
+            backlog_drained: 0,
         }
     }
 
@@ -98,6 +113,23 @@ impl PushQueue {
         }
     }
 
+    fn record_stats(&self, sink: &mut MetricSink) {
+        sink.record("agemon_push_queue_bytes", self.bytes as f64);
+        sink.record("agemon_push_queue_blocks", self.blocks.len() as f64);
+        sink.record(
+            "agemon_push_dropped_blocks_total",
+            self.dropped_blocks as f64,
+        );
+        sink.record("agemon_push_failures_total", self.failed_pushes as f64);
+        if let Some(ts) = self.last_success_timestamp_secs {
+            sink.record("agemon_push_last_success_timestamp_seconds", ts);
+        }
+    }
+
+    fn is_backed_off(&self, now: Instant) -> bool {
+        self.next_attempt.is_some_and(|next| now < next)
+    }
+
     /// Sends queued blocks, oldest first, up to `MAX_BLOCKS_PER_FLUSH` per call,
     /// until the queue is empty or an attempt fails. A failed block stays in the
     /// queue for the next call.
@@ -107,9 +139,7 @@ impl PushQueue {
         mut jitter: impl FnMut(Duration) -> Duration,
         mut send: impl FnMut(&[u8]) -> SendOutcome,
     ) -> Result<()> {
-        if let Some(next_attempt) = self.next_attempt
-            && now() < next_attempt
-        {
+        if self.is_backed_off(now()) {
             debug!(
                 "retry backoff is active; {} block(s) stay in the queue",
                 self.blocks.len()
@@ -117,14 +147,19 @@ impl PushQueue {
             return Ok(());
         }
 
-        let backlog = self.blocks.len().saturating_sub(1);
+        if self.blocks.len() > 1 {
+            self.backlog_active = true;
+        }
         let mut processed = 0usize;
 
         while processed < MAX_BLOCKS_PER_FLUSH
             && let Some(block) = self.blocks.front()
         {
             match send(block) {
-                SendOutcome::Accepted => self.pop_front(),
+                SendOutcome::Accepted => {
+                    self.last_success_timestamp_secs = Some(unix_timestamp().as_secs_f64());
+                    self.pop_front();
+                }
                 SendOutcome::Rejected(reason) => {
                     self.dropped_blocks += 1;
                     warn!("remote storage rejected a block; dropped it: {reason}");
@@ -135,6 +170,7 @@ impl PushQueue {
                     retry_after,
                 } => {
                     self.failed_pushes += 1;
+                    self.backlog_active = true;
                     let delay = match retry_after {
                         Some(d) => d.min(RETRY_AFTER_MAX),
                         None => jitter(self.retry_delay),
@@ -152,14 +188,24 @@ impl PushQueue {
                 }
             }
             processed += 1;
+            if self.backlog_active {
+                self.backlog_drained += 1;
+            }
             // The remote storage gave a final answer, thus it is reachable again.
             self.retry_delay = RETRY_MIN_INTERVAL;
             self.next_attempt = None;
         }
 
-        if backlog > 0 && self.blocks.is_empty() {
-            info!("push queue is empty again; processed {backlog} queued block(s)");
-        } else if !self.blocks.is_empty() {
+        if self.blocks.is_empty() {
+            if self.backlog_active {
+                info!(
+                    "push queue is empty again; drained {} block(s)",
+                    self.backlog_drained
+                );
+                self.backlog_active = false;
+                self.backlog_drained = 0;
+            }
+        } else {
             debug!(
                 "flushed {processed} block(s); {} block(s) remain in the queue",
                 self.blocks.len()
@@ -172,11 +218,7 @@ impl PushQueue {
 /// Adds up to 25% positive jitter to `base` using wall-clock nanoseconds to
 /// spread out synchronized retries across hosts.
 fn apply_jitter(base: Duration) -> Duration {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    add_jitter(base, nanos)
+    add_jitter(base, unix_timestamp().subsec_nanos())
 }
 
 fn add_jitter(base: Duration, entropy: u32) -> Duration {
@@ -198,8 +240,7 @@ pub struct PushClient {
 impl PushClient {
     pub fn new(
         url: &str,
-        username: Option<&str>,
-        password: Option<&str>,
+        auth: Option<BasicAuth<'_>>,
         max_queue_bytes: usize,
         timeout: Duration,
     ) -> Result<Self> {
@@ -210,8 +251,8 @@ impl PushClient {
             .build()
             .into_diagnostic()?;
 
-        let auth_header = match (username, password) {
-            (Some(username), Some(password)) => {
+        let auth_header = match auth {
+            Some(BasicAuth { username, password }) => {
                 if url.scheme() != "https" {
                     warn!(
                         "sending Basic authentication credentials over non-HTTPS scheme ({})",
@@ -224,7 +265,7 @@ impl PushClient {
                 value.set_sensitive(true);
                 Some(value)
             }
-            _ => None,
+            None => None,
         };
 
         Ok(Self {
@@ -237,16 +278,7 @@ impl PushClient {
 
     /// Records self-observability metrics for the push queue into `sink`.
     pub fn record_stats(&self, sink: &mut MetricSink) {
-        sink.record("agemon_push_queue_bytes", self.queue.bytes as f64);
-        sink.record("agemon_push_queue_blocks", self.queue.blocks.len() as f64);
-        sink.record(
-            "agemon_push_dropped_blocks_total",
-            self.queue.dropped_blocks as f64,
-        );
-        sink.record(
-            "agemon_push_failures_total",
-            self.queue.failed_pushes as f64,
-        );
+        self.queue.record_stats(sink);
     }
 
     /// Adds the timeseries to the queue as one block, then sends the queue.
@@ -268,6 +300,42 @@ impl PushClient {
         queue.flush(Instant::now, apply_jitter, |block| {
             send_block(client, url, auth_header.as_ref(), block)
         })
+    }
+
+    /// Attempts a best-effort flush of remaining queued blocks before process exit.
+    ///
+    /// Skips network I/O if retry backoff is currently active so shutdown does not
+    /// stall against an unreachable endpoint.
+    pub fn flush_on_shutdown(&mut self) {
+        if self.queue.blocks.is_empty() {
+            return;
+        }
+        if self.queue.is_backed_off(Instant::now()) {
+            warn!(
+                "exiting with {} queued block(s) ({} bytes); remote storage is in retry backoff",
+                self.queue.blocks.len(),
+                self.queue.bytes
+            );
+            return;
+        }
+
+        let Self {
+            client,
+            url,
+            auth_header,
+            queue,
+        } = self;
+        if let Err(err) = queue.flush(Instant::now, apply_jitter, |block| {
+            send_block(client, url, auth_header.as_ref(), block)
+        }) {
+            warn!("shutdown flush failed: {err}");
+        } else if !queue.blocks.is_empty() {
+            warn!(
+                "exiting with {} queued block(s) ({} bytes) still remaining",
+                queue.blocks.len(),
+                queue.bytes
+            );
+        }
     }
 }
 
@@ -335,7 +403,8 @@ fn send_block(
 }
 
 /// Status codes for which the block is dropped, because the remote storage will
-/// not accept the same block on a retry. All other non-2xx codes are retried.
+/// not accept the same block on a retry. All other non-2xx codes (including 401/403/404,
+/// matching vmagent so transient proxy/auth glitches do not lose data) are retried.
 fn is_rejection(status: StatusCode) -> bool {
     matches!(
         status,
@@ -364,6 +433,7 @@ mod tests {
     use prometheus_remote_write::{Label, Sample};
 
     use super::*;
+    use crate::metrics::find_metric;
 
     const URL: &str = "http://localhost:9090/api/v1/write";
     const TIMEOUT: Duration = Duration::from_secs(30);
@@ -434,20 +504,24 @@ mod tests {
 
     #[test]
     fn test_new_rejects_invalid_url() {
-        assert!(PushClient::new("not a url", None, None, 0, TIMEOUT).is_err());
+        assert!(PushClient::new("not a url", None, 0, TIMEOUT).is_err());
     }
 
     #[test]
     fn test_new_builds_basic_auth_header() {
-        let client = PushClient::new(URL, Some("user"), Some("pass"), 0, TIMEOUT).unwrap();
+        let auth = Some(BasicAuth {
+            username: "user",
+            password: "pass",
+        });
+        let client = PushClient::new(URL, auth, 0, TIMEOUT).unwrap();
         let auth = client.auth_header.expect("auth header should be set");
         assert_eq!(auth.to_str().unwrap(), "Basic dXNlcjpwYXNz");
         assert!(auth.is_sensitive());
     }
 
     #[test]
-    fn test_new_skips_auth_without_password() {
-        let client = PushClient::new(URL, Some("user"), None, 0, TIMEOUT).unwrap();
+    fn test_new_without_auth() {
+        let client = PushClient::new(URL, None, 0, TIMEOUT).unwrap();
         assert!(client.auth_header.is_none());
     }
 
@@ -473,6 +547,9 @@ mod tests {
         assert_eq!(sent, [vec![1], vec![2], vec![3]]);
         assert!(queue.blocks.is_empty());
         assert_eq!(queue.bytes, 0);
+        assert!(!queue.backlog_active);
+        assert_eq!(queue.backlog_drained, 0);
+        assert!(queue.last_success_timestamp_secs.is_some());
     }
 
     #[test]
@@ -626,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_caps_blocks_per_call() {
+    fn test_flush_caps_blocks_per_call_and_tracks_total_drained() {
         let mut queue = PushQueue::new(1024 * 1024);
         for i in 0..(MAX_BLOCKS_PER_FLUSH + 5) {
             queue.enqueue(vec![i as u8]);
@@ -645,6 +722,35 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(sent, MAX_BLOCKS_PER_FLUSH);
         assert_eq!(queue.blocks.len(), 5);
+        assert!(queue.backlog_active);
+        assert_eq!(queue.backlog_drained, MAX_BLOCKS_PER_FLUSH);
+
+        // Second flush drains the remaining 5 and resets backlog tracking.
+        let result = queue.flush(|| now, no_jitter, |_| SendOutcome::Accepted);
+        assert!(result.is_ok());
+        assert!(queue.blocks.is_empty());
+        assert!(!queue.backlog_active);
+        assert_eq!(queue.backlog_drained, 0);
+    }
+
+    #[test]
+    fn test_record_stats_emits_last_success_only_after_success() {
+        let mut queue = PushQueue::new(1024);
+        let mut sink = MetricSink::new(1000, "testhost");
+        queue.record_stats(&mut sink);
+        let before = sink.into_series();
+        assert!(find_metric(&before, "agemon_push_last_success_timestamp_seconds").is_empty());
+
+        queue.enqueue(vec![1]);
+        queue
+            .flush(Instant::now, no_jitter, |_| SendOutcome::Accepted)
+            .unwrap();
+        let mut sink = MetricSink::new(2000, "testhost");
+        queue.record_stats(&mut sink);
+        let after = sink.into_series();
+        let ts = find_metric(&after, "agemon_push_last_success_timestamp_seconds");
+        assert_eq!(ts.len(), 1);
+        assert!(ts[0].samples[0].value > 0.0);
     }
 
     #[test]
@@ -708,8 +814,11 @@ mod tests {
     fn test_push_http_sends_remote_write_headers_and_snappy_body() {
         let (url, server) =
             spawn_mock_server("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
-        let mut client =
-            PushClient::new(&url, Some("alice"), Some("secret"), 1024 * 1024, TIMEOUT).unwrap();
+        let auth = Some(BasicAuth {
+            username: "alice",
+            password: "secret",
+        });
+        let mut client = PushClient::new(&url, auth, 1024 * 1024, TIMEOUT).unwrap();
 
         client.push(sample_timeseries()).unwrap();
         let (headers, body) = server.join().unwrap();
@@ -729,7 +838,7 @@ mod tests {
         let (url, server) = spawn_mock_server(
             "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 45\r\nContent-Length: 4\r\n\r\nbusy",
         );
-        let mut client = PushClient::new(&url, None, None, 1024 * 1024, TIMEOUT).unwrap();
+        let mut client = PushClient::new(&url, None, 1024 * 1024, TIMEOUT).unwrap();
 
         assert!(client.push(sample_timeseries()).is_err());
         let _ = server.join().unwrap();
@@ -743,11 +852,28 @@ mod tests {
         let (url, server) = spawn_mock_server(
             "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large",
         );
-        let mut client = PushClient::new(&url, None, None, 1024 * 1024, TIMEOUT).unwrap();
+        let mut client = PushClient::new(&url, None, 1024 * 1024, TIMEOUT).unwrap();
 
         assert!(client.push(sample_timeseries()).is_ok());
         let _ = server.join().unwrap();
         assert!(client.queue.blocks.is_empty());
         assert_eq!(client.queue.dropped_blocks, 1);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_drains_queued_block() {
+        let (url, server) =
+            spawn_mock_server("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let mut client = PushClient::new(&url, None, 1024 * 1024, TIMEOUT).unwrap();
+        let block = WriteRequest {
+            timeseries: sample_timeseries(),
+        }
+        .encode_compressed()
+        .unwrap();
+        client.queue.enqueue(block);
+
+        client.flush_on_shutdown();
+        let _ = server.join().unwrap();
+        assert!(client.queue.blocks.is_empty());
     }
 }
