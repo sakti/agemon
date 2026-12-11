@@ -1,10 +1,30 @@
+use std::{borrow::Cow, collections::HashSet};
+
 use sysinfo::Components;
 
 use super::MetricSink;
 
+/// Returns `label` if unused, or appends ` #2`, ` #3`, ... until unique so
+/// multiple sensors sharing a label do not produce duplicate time series.
+fn unique_sensor_label<'a>(label: &'a str, used: &mut HashSet<String>) -> Cow<'a, str> {
+    if used.insert(label.to_owned()) {
+        return Cow::Borrowed(label);
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{label} #{index}");
+        if used.insert(candidate.clone()) {
+            return Cow::Owned(candidate);
+        }
+        index += 1;
+    }
+}
+
 pub fn collect(components: &Components, sink: &mut MetricSink) {
+    let mut used_labels = HashSet::new();
     for component in components {
-        let labels = [("sensor", component.label())];
+        let sensor = unique_sensor_label(component.label(), &mut used_labels);
+        let labels = [("sensor", sensor.as_ref())];
 
         if let Some(temp) = component.temperature() {
             sink.record_with("agemon_temperature_celsius", temp as f64, &labels);
@@ -30,6 +50,15 @@ mod tests {
 
     use super::*;
     use crate::metrics::get_label_value;
+
+    #[test]
+    fn test_unique_sensor_label_disambiguates_duplicates() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite");
+        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite #2");
+        assert_eq!(unique_sensor_label("Composite", &mut used), "Composite #3");
+        assert_eq!(unique_sensor_label("CPU", &mut used), "CPU");
+    }
 
     #[test]
     fn test_temperature_metrics_have_sensor_label() {

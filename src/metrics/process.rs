@@ -26,52 +26,50 @@ pub fn collect(sys: &System, top_n: usize, sink: &mut MetricSink) {
 
     sink.record("agemon_process_count", process_count as f64);
 
-    // Top N by CPU
-    let mut cpu_sorted: Vec<_> = cpu_by_name.into_iter().collect();
-    cpu_sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    record_top_n(
+        "agemon_process_cpu_usage_percent",
+        cpu_by_name.into_iter().collect(),
+        top_n,
+        sink,
+    );
+    record_top_n(
+        "agemon_process_memory_bytes",
+        mem_by_name
+            .into_iter()
+            .map(|(name, mem)| (name, mem as f64))
+            .collect(),
+        top_n,
+        sink,
+    );
+}
 
-    let mut other_cpu = 0.0;
-    for (i, (name, cpu)) in cpu_sorted.iter().enumerate() {
-        if i < top_n {
-            sink.record_with(
-                "agemon_process_cpu_usage_percent",
-                *cpu,
-                &[("process", name.as_str())],
-            );
+fn record_top_n(
+    metric: &str,
+    mut entries: Vec<(String, f64)>,
+    top_n: usize,
+    sink: &mut MetricSink,
+) {
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let has_tail = entries.len() > top_n;
+    let tail_sum: f64 = if has_tail {
+        entries[top_n..].iter().map(|(_, v)| *v).sum()
+    } else {
+        0.0
+    };
+
+    let mut folded_into_existing_other = false;
+    for (name, value) in entries.iter().take(top_n) {
+        let value = if has_tail && name == "other" {
+            folded_into_existing_other = true;
+            *value + tail_sum
         } else {
-            other_cpu += cpu;
-        }
+            *value
+        };
+        sink.record_with(metric, value, &[("process", name.as_str())]);
     }
-    if cpu_sorted.len() > top_n {
-        sink.record_with(
-            "agemon_process_cpu_usage_percent",
-            other_cpu,
-            &[("process", "other")],
-        );
-    }
-
-    // Top N by memory
-    let mut mem_sorted: Vec<_> = mem_by_name.into_iter().collect();
-    mem_sorted.sort_by_key(|(_, mem)| std::cmp::Reverse(*mem));
-
-    let mut other_mem: u64 = 0;
-    for (i, (name, mem)) in mem_sorted.iter().enumerate() {
-        if i < top_n {
-            sink.record_with(
-                "agemon_process_memory_bytes",
-                *mem as f64,
-                &[("process", name.as_str())],
-            );
-        } else {
-            other_mem += mem;
-        }
-    }
-    if mem_sorted.len() > top_n {
-        sink.record_with(
-            "agemon_process_memory_bytes",
-            other_mem as f64,
-            &[("process", "other")],
-        );
+    if has_tail && !folded_into_existing_other {
+        sink.record_with(metric, tail_sum, &[("process", "other")]);
     }
 }
 
@@ -179,5 +177,29 @@ mod tests {
         for ts in cpu_metrics {
             assert!(get_label_value(ts, "process").is_some());
         }
+    }
+
+    #[test]
+    fn test_record_top_n_folds_tail_into_existing_other_process() {
+        let mut sink = MetricSink::new(1000, "testhost");
+        record_top_n(
+            "agemon_process_cpu_usage_percent",
+            vec![
+                ("other".to_string(), 50.0),
+                ("a".to_string(), 30.0),
+                ("b".to_string(), 10.0),
+                ("c".to_string(), 5.0),
+            ],
+            2,
+            &mut sink,
+        );
+        let series = sink.into_series();
+        let others: Vec<_> = series
+            .iter()
+            .filter(|ts| get_label_value(ts, "process") == Some("other"))
+            .collect();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].samples[0].value, 65.0);
+        assert_eq!(series.len(), 2);
     }
 }

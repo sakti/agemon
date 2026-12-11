@@ -1,4 +1,9 @@
-use std::{collections::HashMap, fs, io, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, BufRead, BufReader},
+    path::Path,
+};
 
 use procfs::{Current, CurrentSI};
 
@@ -14,6 +19,7 @@ pub fn collect(sink: &mut MetricSink) {
     collect_file_descriptors(sink);
     collect_kernel_stats(sink);
     collect_psi(sink);
+    collect_meminfo(sink);
     collect_vmstat(sink);
     collect_snmp(sink);
     collect_netstat(sink);
@@ -23,43 +29,49 @@ pub fn collect(sink: &mut MetricSink) {
     collect_timex(sink);
 }
 
+/// Counts TCP socket states by streaming `/proc/net/tcp{,6}` line-by-line
+/// instead of allocating a struct per socket.
+fn count_tcp_states(reader: impl BufRead) -> io::Result<[(&'static str, u64); 5]> {
+    let mut established: u64 = 0;
+    let mut listen: u64 = 0;
+    let mut time_wait: u64 = 0;
+    let mut close_wait: u64 = 0;
+    let mut other: u64 = 0;
+
+    for line in reader.lines().skip(1) {
+        let line = line?;
+        let Some(state) = line.split_whitespace().nth(3) else {
+            continue;
+        };
+        let Ok(code) = u8::from_str_radix(state, 16) else {
+            continue;
+        };
+        match code {
+            0x01 => established += 1,
+            0x0A => listen += 1,
+            0x06 => time_wait += 1,
+            0x08 => close_wait += 1,
+            _ => other += 1,
+        }
+    }
+
+    Ok([
+        ("established", established),
+        ("listen", listen),
+        ("time_wait", time_wait),
+        ("close_wait", close_wait),
+        ("other", other),
+    ])
+}
+
 fn collect_tcp_connections(sink: &mut MetricSink) {
-    for (metric_name, source, entries) in [
-        (
-            "agemon_tcp_connections",
-            "/proc/net/tcp",
-            procfs::net::tcp(),
-        ),
-        (
-            "agemon_tcp6_connections",
-            "/proc/net/tcp6",
-            procfs::net::tcp6(),
-        ),
+    for (metric_name, source) in [
+        ("agemon_tcp_connections", "/proc/net/tcp"),
+        ("agemon_tcp6_connections", "/proc/net/tcp6"),
     ] {
-        if let Some(entries) = sink.record_source(source, entries) {
-            let mut established: u64 = 0;
-            let mut listen: u64 = 0;
-            let mut time_wait: u64 = 0;
-            let mut close_wait: u64 = 0;
-            let mut other: u64 = 0;
-
-            for entry in &entries {
-                match entry.state {
-                    procfs::net::TcpState::Established => established += 1,
-                    procfs::net::TcpState::Listen => listen += 1,
-                    procfs::net::TcpState::TimeWait => time_wait += 1,
-                    procfs::net::TcpState::CloseWait => close_wait += 1,
-                    _ => other += 1,
-                }
-            }
-
-            for (state, count) in [
-                ("established", established),
-                ("listen", listen),
-                ("time_wait", time_wait),
-                ("close_wait", close_wait),
-                ("other", other),
-            ] {
+        let counts = fs::File::open(source).and_then(|file| count_tcp_states(BufReader::new(file)));
+        if let Some(counts) = sink.record_source(source, counts) {
+            for (state, count) in counts {
                 sink.record_with(metric_name, count as f64, &[("state", state)]);
             }
         }
@@ -129,44 +141,100 @@ fn collect_psi(sink: &mut MetricSink) {
     if let Some(psi) =
         sink.record_source("/proc/pressure/memory", procfs::MemoryPressure::current())
     {
-        for (prefix, record) in [("some", &psi.some), ("full", &psi.full)] {
-            sink.record(
-                &format!("agemon_psi_memory_{prefix}_avg10"),
-                record.avg10.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_memory_{prefix}_avg60"),
-                record.avg60.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_memory_{prefix}_avg300"),
-                record.avg300.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_memory_{prefix}_seconds_total"),
-                record.total as f64 / MICROS_PER_SEC,
-            );
+        for ([avg10, avg60, avg300, total], record) in [
+            (
+                [
+                    "agemon_psi_memory_some_avg10",
+                    "agemon_psi_memory_some_avg60",
+                    "agemon_psi_memory_some_avg300",
+                    "agemon_psi_memory_some_seconds_total",
+                ],
+                &psi.some,
+            ),
+            (
+                [
+                    "agemon_psi_memory_full_avg10",
+                    "agemon_psi_memory_full_avg60",
+                    "agemon_psi_memory_full_avg300",
+                    "agemon_psi_memory_full_seconds_total",
+                ],
+                &psi.full,
+            ),
+        ] {
+            sink.record(avg10, record.avg10.into());
+            sink.record(avg60, record.avg60.into());
+            sink.record(avg300, record.avg300.into());
+            sink.record(total, record.total as f64 / MICROS_PER_SEC);
         }
     }
 
     if let Some(psi) = sink.record_source("/proc/pressure/io", procfs::IoPressure::current()) {
-        for (prefix, record) in [("some", &psi.some), ("full", &psi.full)] {
-            sink.record(
-                &format!("agemon_psi_io_{prefix}_avg10"),
-                record.avg10.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_io_{prefix}_avg60"),
-                record.avg60.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_io_{prefix}_avg300"),
-                record.avg300.into(),
-            );
-            sink.record(
-                &format!("agemon_psi_io_{prefix}_seconds_total"),
-                record.total as f64 / MICROS_PER_SEC,
-            );
+        for ([avg10, avg60, avg300, total], record) in [
+            (
+                [
+                    "agemon_psi_io_some_avg10",
+                    "agemon_psi_io_some_avg60",
+                    "agemon_psi_io_some_avg300",
+                    "agemon_psi_io_some_seconds_total",
+                ],
+                &psi.some,
+            ),
+            (
+                [
+                    "agemon_psi_io_full_avg10",
+                    "agemon_psi_io_full_avg60",
+                    "agemon_psi_io_full_avg300",
+                    "agemon_psi_io_full_seconds_total",
+                ],
+                &psi.full,
+            ),
+        ] {
+            sink.record(avg10, record.avg10.into());
+            sink.record(avg60, record.avg60.into());
+            sink.record(avg300, record.avg300.into());
+            sink.record(total, record.total as f64 / MICROS_PER_SEC);
+        }
+    }
+}
+
+/// Parses `/proc/meminfo` fields into bytes (fields suffixed with `kB` are multiplied by 1024).
+fn parse_meminfo(contents: &str) -> HashMap<&str, f64> {
+    let mut values = HashMap::new();
+    for line in contents.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(value) = parts.next().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        let bytes = match parts.next() {
+            Some("kB") => value * 1024.0,
+            _ => value,
+        };
+        values.insert(key.trim(), bytes);
+    }
+    values
+}
+
+fn collect_meminfo(sink: &mut MetricSink) {
+    const SOURCE: &str = "/proc/meminfo";
+
+    let Some(contents) = sink.record_source(SOURCE, fs::read_to_string(SOURCE)) else {
+        return;
+    };
+    let meminfo = parse_meminfo(&contents);
+
+    for (key, metric_name) in [
+        ("Buffers", "agemon_memory_buffers_bytes"),
+        ("Cached", "agemon_memory_cached_bytes"),
+        ("Slab", "agemon_memory_slab_bytes"),
+        ("SReclaimable", "agemon_memory_slab_reclaimable_bytes"),
+        ("Dirty", "agemon_memory_dirty_bytes"),
+        ("Writeback", "agemon_memory_writeback_bytes"),
+    ] {
+        if let Some(&value) = meminfo.get(key) {
+            sink.record(metric_name, value);
         }
     }
 }
@@ -563,6 +631,66 @@ mod tests {
         assert_eq!(received.len(), transmitted.len());
         for ts in received.iter().chain(transmitted.iter()) {
             assert!(get_label_value(ts, "interface").is_some());
+        }
+    }
+
+    #[test]
+    fn test_count_tcp_states() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100
+   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 101
+   2: 0100007F:1F90 0100007F:C351 06 00000000:00000000 00:00000000 00000000  1000        0 102
+   3: 0100007F:1F90 0100007F:C352 08 00000000:00000000 00:00000000 00000000  1000        0 103
+   4: 0100007F:1F90 0100007F:C353 02 00000000:00000000 00:00000000 00000000  1000        0 104
+";
+        let counts = count_tcp_states(io::Cursor::new(sample)).unwrap();
+        assert_eq!(
+            counts,
+            [
+                ("established", 1),
+                ("listen", 1),
+                ("time_wait", 1),
+                ("close_wait", 1),
+                ("other", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_meminfo() {
+        let sample = "\
+MemTotal:       16384000 kB
+Buffers:          512000 kB
+Cached:          2048000 kB
+Dirty:               128 kB
+Writeback:             0 kB
+Slab:             256000 kB
+SReclaimable:     192000 kB
+HugePages_Total:       0
+";
+        let parsed = parse_meminfo(sample);
+        assert_eq!(parsed.get("Buffers"), Some(&(512_000.0 * 1024.0)));
+        assert_eq!(parsed.get("Cached"), Some(&(2_048_000.0 * 1024.0)));
+        assert_eq!(parsed.get("Dirty"), Some(&(128.0 * 1024.0)));
+        assert_eq!(parsed.get("Writeback"), Some(&0.0));
+        assert_eq!(parsed.get("Slab"), Some(&(256_000.0 * 1024.0)));
+        assert_eq!(parsed.get("SReclaimable"), Some(&(192_000.0 * 1024.0)));
+        assert_eq!(parsed.get("HugePages_Total"), Some(&0.0));
+    }
+
+    #[test]
+    fn test_meminfo_metrics_are_collected() {
+        let timeseries = collected();
+        for name in [
+            "agemon_memory_buffers_bytes",
+            "agemon_memory_cached_bytes",
+            "agemon_memory_slab_bytes",
+            "agemon_memory_slab_reclaimable_bytes",
+            "agemon_memory_dirty_bytes",
+            "agemon_memory_writeback_bytes",
+        ] {
+            assert_eq!(find_metric(&timeseries, name).len(), 1, "{name}");
         }
     }
 }
