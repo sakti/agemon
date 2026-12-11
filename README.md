@@ -22,6 +22,12 @@ A lightweight agent that collects system metrics and pushes them to Prometheus v
 | `agemon_memory_free_bytes` | gauge | - | Free physical memory in bytes |
 | `agemon_memory_available_bytes` | gauge | - | Available memory (includes cached/buffered) |
 | `agemon_memory_usage_ratio` | gauge | - | Memory usage ratio (0.0-1.0) |
+| `agemon_memory_buffers_bytes` | gauge | - | Memory used for block device buffers (`/proc/meminfo`, Linux only) |
+| `agemon_memory_cached_bytes` | gauge | - | Page cache memory (`/proc/meminfo`, Linux only) |
+| `agemon_memory_slab_bytes` | gauge | - | Kernel slab allocator memory (`/proc/meminfo`, Linux only) |
+| `agemon_memory_slab_reclaimable_bytes` | gauge | - | Reclaimable kernel slab memory (`/proc/meminfo`, Linux only) |
+| `agemon_memory_dirty_bytes` | gauge | - | Memory waiting to be written back to disk (`/proc/meminfo`, Linux only) |
+| `agemon_memory_writeback_bytes` | gauge | - | Memory actively being written back to disk (`/proc/meminfo`, Linux only) |
 | `agemon_swap_total_bytes` | gauge | - | Total swap space in bytes |
 | `agemon_swap_used_bytes` | gauge | - | Used swap space in bytes |
 | `agemon_swap_free_bytes` | gauge | - | Free swap space in bytes |
@@ -59,6 +65,8 @@ On Linux, `tmpfs` mounts such as `/tmp` and `/dev/shm` are included. Network fil
 
 The metrics with a `device` label come from `/proc/diskstats` (Linux only). Only whole devices are reported: partitions and `loop`, `ram` and `zram` devices are skipped.
 
+Note: On Linux, `agemon_disk_io_*_bytes_per_sec` reads `/proc/<pid>/io`, which the kernel restricts to the owning user. When running unprivileged (for example under `DynamicUser=yes`), prefer `rate(agemon_disk_io_read_bytes_total[...])` and `rate(agemon_disk_io_written_bytes_total[...])` instead.
+
 ### Network
 
 | Metric | Type | Labels | Description |
@@ -93,6 +101,16 @@ The metrics with a `device` label come from `/proc/diskstats` (Linux only). Only
 | `agemon_load_average_5m` | gauge | - | 5-minute load average |
 | `agemon_load_average_15m` | gauge | - | 15-minute load average |
 | `agemon_info` | gauge | `os_name`, `os_version`, `kernel_version`, `arch`, `version` | System information (always 1). `version` is the AgeMon version. |
+
+### Agent
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `agemon_collection_duration_seconds` | gauge | - | Duration of the metric collection cycle in seconds |
+| `agemon_push_queue_bytes` | gauge | - | Current size of the in-memory failed-push queue in bytes |
+| `agemon_push_queue_blocks` | gauge | - | Current number of blocks queued for retry |
+| `agemon_push_dropped_blocks_total` | counter | - | Blocks dropped due to queue overflow or permanent HTTP rejection |
+| `agemon_push_failures_total` | counter | - | Failed push attempts that triggered a retry |
 
 ### Processes
 
@@ -165,8 +183,8 @@ sudo systemctl enable --now agemon
 ```
 
 Set the endpoint and any credentials as described below before starting.
-Upgrades preserve local configuration. Restart an active service after
-upgrading to load the new binary.
+Upgrades preserve local configuration and automatically restart the service if
+it is already running.
 
 ### Linux release tarball
 
@@ -244,7 +262,7 @@ agemon [OPTIONS]
 
 | Option | Environment Variable | Description | Default |
 |--------|---------------------|-------------|---------|
-| `-i, --interval` | - | Interval between metric collections in seconds (minimum `1`) | `15` |
+| `-i, --interval` | `AGEMON_INTERVAL` | Interval between metric collections in seconds (minimum `1`) | `15` |
 | `-r, --remote-write-url` | `AGEMON_REMOTE_WRITE_URL` | Prometheus remote write endpoint URL | `http://localhost:9090/api/v1/write` |
 | `-u, --username` | `AGEMON_REMOTE_WRITE_USERNAME` | Username for Basic authentication (optional) | - |
 | `-p, --password` | `AGEMON_REMOTE_WRITE_PASSWORD` | Password for Basic authentication (optional) | - |
@@ -252,6 +270,7 @@ agemon [OPTIONS]
 | `-t, --top-processes` | `AGEMON_TOP_PROCESSES` | Number of top processes to report by CPU and memory (`0` disables) | `10` |
 | `--hostname` | `AGEMON_HOSTNAME` | Value of the `hostname` label | system hostname |
 | `--max-queue-bytes` | `AGEMON_MAX_QUEUE_BYTES` | Maximum size of the in-memory queue for failed pushes, in bytes (`0` keeps only the newest block) | `8388608` |
+| `--push-timeout` | `AGEMON_PUSH_TIMEOUT` | HTTP request timeout for pushing metrics in seconds (minimum `1`) | `30` |
 
 ### Examples
 
@@ -285,10 +304,10 @@ Each collection is encoded as one block. AgeMon handles a failed push almost the
   other unexpected status) stays in an in-memory queue. AgeMon sends the queue again on
   a subsequent collection, oldest block first, so the samples arrive in timestamp order.
 - After a failure, AgeMon waits before the next attempt. The delay starts at 1 second and
-  doubles on each consecutive failure, to a maximum of 60 seconds. A `Retry-After` response
-  header in seconds overrides the delay.
-- A block that gets a `400`, `409` or `415` response is dropped, because a retry cannot
-  succeed. The log shows the response body.
+  doubles on each consecutive failure (with up to 25% jitter), to a maximum of 60 seconds.
+  A `Retry-After` response header in seconds overrides the delay.
+- A block that gets a `400`, `409`, `413`, `415` or `422` response is dropped, because a
+  retry cannot succeed. The log shows a truncated snippet of the response body.
 - When the queue is larger than `--max-queue-bytes`, AgeMon drops the oldest blocks.
 - The queue is not written to disk. A restart loses the queued blocks.
 
@@ -325,7 +344,7 @@ docker run -d --name agemon \
 - Disk metrics show the mounts that the container can see. Bind-mount the host
   filesystems (read-only) if you need them.
 
-## Home Manager Module
+## NixOS and Home Manager Modules
 
 Add to your flake inputs:
 
@@ -335,7 +354,28 @@ Add to your flake inputs:
 }
 ```
 
-Then enable the service:
+### NixOS (system service)
+
+```nix
+{
+  imports = [inputs.agemon.nixosModules.default];
+
+  services.agemon = {
+    enable = true;
+    interval = 15;
+    remoteWriteUrl = "https://prometheus.example.com/api/v1/write";
+    username = "myuser";
+    passwordFile = "/run/secrets/agemon-password"; # loaded via systemd LoadCredential
+    # hostname = "my-host"; # optional, default is the system hostname
+    # topProcesses = 10; # optional, 0 disables the process metrics
+    # maxQueueBytes = 8388608; # optional, in-memory queue limit for failed pushes
+    # pushTimeout = 30; # optional, HTTP timeout in seconds
+    # environmentFile = "/run/secrets/agemon-env"; # optional, KEY=value lines
+  };
+}
+```
+
+### Home Manager (Linux systemd user service / macOS launchd agent)
 
 ```nix
 {
@@ -350,7 +390,8 @@ Then enable the service:
     # hostname = "my-host"; # optional, default is the system hostname
     # topProcesses = 10; # optional, 0 disables the process metrics
     # maxQueueBytes = 8388608; # optional, in-memory queue limit for failed pushes
-    # environmentFile = "/run/secrets/agemon-env"; # optional, KEY=value lines
+    # pushTimeout = 30; # optional, HTTP timeout in seconds
+    # environmentFile = "/run/secrets/agemon-env"; # optional, KEY=value lines (Linux only)
   };
 }
 ```

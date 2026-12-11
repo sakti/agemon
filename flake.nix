@@ -161,8 +161,8 @@
             echo 'Architecture: ${arch}' >> pkg/DEBIAN/control
             echo /etc/agemon/agemon.env > pkg/DEBIAN/conffiles
             install -m755 ${./packaging/debian/prerm} pkg/DEBIAN/prerm
-            install -m755 ${./packaging/debian/reload-systemd} pkg/DEBIAN/postinst
-            install -m755 ${./packaging/debian/reload-systemd} pkg/DEBIAN/postrm
+            install -m755 ${./packaging/debian/postinst} pkg/DEBIAN/postinst
+            install -m755 ${./packaging/debian/postrm} pkg/DEBIAN/postrm
             export SOURCE_DATE_EPOCH=1
             dpkg-deb --root-owner-group --build pkg "$out/agemon_${version}_${arch}.deb"
           '';
@@ -177,6 +177,35 @@
       ...
     }: let
       cfg = config.services.agemon;
+      args =
+        [
+          "--interval"
+          (toString cfg.interval)
+          "--remote-write-url"
+          cfg.remoteWriteUrl
+          "--top-processes"
+          (toString cfg.topProcesses)
+        ]
+        ++ lib.optionals (cfg.username != null) [
+          "--username"
+          cfg.username
+        ]
+        ++ lib.optionals (cfg.passwordFile != null) [
+          "--password-file"
+          (toString cfg.passwordFile)
+        ]
+        ++ lib.optionals (cfg.hostname != null) [
+          "--hostname"
+          cfg.hostname
+        ]
+        ++ lib.optionals (cfg.maxQueueBytes != null) [
+          "--max-queue-bytes"
+          (toString cfg.maxQueueBytes)
+        ]
+        ++ lib.optionals (cfg.pushTimeout != null) [
+          "--push-timeout"
+          (toString cfg.pushTimeout)
+        ];
     in {
       options.services.agemon = {
         enable = lib.mkEnableOption "agemon service";
@@ -221,6 +250,7 @@
           description = ''
             Optional systemd EnvironmentFile with KEY=value lines, e.g.
             AGEMON_REMOTE_WRITE_PASSWORD=secret. Use passwordFile for a raw secret.
+            (Linux only.)
           '';
         };
 
@@ -241,52 +271,179 @@
           default = null;
           description = "Maximum size in bytes of the in-memory queue for failed pushes. Default is the agemon default.";
         };
+
+        pushTimeout = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "HTTP request timeout for pushing metrics in seconds. Default is the agemon default.";
+        };
+      };
+
+      config = lib.mkIf cfg.enable (lib.mkMerge [
+        (lib.mkIf pkgs.stdenv.isLinux {
+          systemd.user.services.agemon = {
+            Unit = {
+              Description = "Agent Monitoring - push system metrics to Prometheus";
+            };
+
+            Service = {
+              Type = "simple";
+              EnvironmentFile = lib.optionals (cfg.environmentFile != null) [
+                cfg.environmentFile
+              ];
+              ExecStart = "${cfg.package}/bin/agemon ${lib.escapeShellArgs args}";
+              Restart = "on-failure";
+              RestartSec = 5;
+            };
+
+            Install = {
+              WantedBy = ["default.target"];
+            };
+          };
+        })
+        (lib.mkIf pkgs.stdenv.isDarwin {
+          launchd.agents.agemon = {
+            enable = true;
+            config = {
+              ProgramArguments = ["${cfg.package}/bin/agemon"] ++ args;
+              KeepAlive = true;
+              RunAtLoad = true;
+            };
+          };
+        })
+      ]);
+    };
+
+    nixosModules.default = {
+      config,
+      lib,
+      pkgs,
+      ...
+    }: let
+      cfg = config.services.agemon;
+      args =
+        [
+          "--interval"
+          (toString cfg.interval)
+          "--remote-write-url"
+          cfg.remoteWriteUrl
+          "--top-processes"
+          (toString cfg.topProcesses)
+        ]
+        ++ lib.optionals (cfg.username != null) [
+          "--username"
+          cfg.username
+        ]
+        ++ lib.optionals (cfg.passwordFile != null) [
+          "--password-file"
+          "%d/remote-write-password"
+        ]
+        ++ lib.optionals (cfg.hostname != null) [
+          "--hostname"
+          cfg.hostname
+        ]
+        ++ lib.optionals (cfg.maxQueueBytes != null) [
+          "--max-queue-bytes"
+          (toString cfg.maxQueueBytes)
+        ]
+        ++ lib.optionals (cfg.pushTimeout != null) [
+          "--push-timeout"
+          (toString cfg.pushTimeout)
+        ];
+    in {
+      options.services.agemon = {
+        enable = lib.mkEnableOption "agemon host metrics agent";
+
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          description = "The agemon package to use.";
+        };
+
+        interval = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 15;
+          description = "Interval between metric collections in seconds.";
+        };
+
+        remoteWriteUrl = lib.mkOption {
+          type = lib.types.str;
+          default = "http://localhost:9090/api/v1/write";
+          description = "Prometheus remote write endpoint URL.";
+        };
+
+        username = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Username for Basic authentication.";
+        };
+
+        passwordFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            Path to a root-readable file containing only the password for Basic
+            authentication (loaded via systemd LoadCredential).
+          '';
+        };
+
+        environmentFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "Optional systemd EnvironmentFile with KEY=value lines.";
+        };
+
+        topProcesses = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = 10;
+          description = "Number of top processes to report by CPU and memory (0 to disable).";
+        };
+
+        hostname = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Value of the hostname label. Default is the system hostname.";
+        };
+
+        maxQueueBytes = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.unsigned;
+          default = null;
+          description = "Maximum size in bytes of the in-memory queue for failed pushes.";
+        };
+
+        pushTimeout = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "HTTP request timeout for pushing metrics in seconds.";
+        };
       };
 
       config = lib.mkIf cfg.enable {
-        systemd.user.services.agemon = {
-          Unit = {
-            Description = "Agent Monitoring - push system metrics to Prometheus";
-          };
+        systemd.services.agemon = {
+          description = "AgeMon host metrics agent";
+          wants = ["network-online.target"];
+          after = ["network-online.target"];
+          wantedBy = ["multi-user.target"];
 
-          Service = {
-            Type = "simple";
-            EnvironmentFile = lib.optionals (cfg.environmentFile != null) [
-              cfg.environmentFile
+          serviceConfig = {
+            DynamicUser = true;
+            EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+            LoadCredential = lib.mkIf (cfg.passwordFile != null) [
+              "remote-write-password:${cfg.passwordFile}"
             ];
-            ExecStart = let
-              args =
-                [
-                  "--interval"
-                  (toString cfg.interval)
-                  "--remote-write-url"
-                  cfg.remoteWriteUrl
-                  "--top-processes"
-                  (toString cfg.topProcesses)
-                ]
-                ++ lib.optionals (cfg.username != null) [
-                  "--username"
-                  cfg.username
-                ]
-                ++ lib.optionals (cfg.passwordFile != null) [
-                  "--password-file"
-                  (toString cfg.passwordFile)
-                ]
-                ++ lib.optionals (cfg.hostname != null) [
-                  "--hostname"
-                  cfg.hostname
-                ]
-                ++ lib.optionals (cfg.maxQueueBytes != null) [
-                  "--max-queue-bytes"
-                  (toString cfg.maxQueueBytes)
-                ];
-            in "${cfg.package}/bin/agemon ${lib.escapeShellArgs args}";
+            ExecStart = "${cfg.package}/bin/agemon ${lib.escapeShellArgs args}";
             Restart = "on-failure";
             RestartSec = 5;
-          };
-
-          Install = {
-            WantedBy = ["default.target"];
+            CapabilityBoundingSet = "";
+            LockPersonality = true;
+            MemoryDenyWriteExecute = true;
+            ProtectControlGroups = true;
+            ProtectKernelLogs = true;
+            ProtectKernelModules = true;
+            ProtectKernelTunables = true;
+            RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX" "AF_NETLINK"];
+            RestrictNamespaces = true;
+            RestrictRealtime = true;
           };
         };
       };

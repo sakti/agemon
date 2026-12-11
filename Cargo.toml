@@ -2,10 +2,17 @@
 name = "agemon"
 version = "0.1.1"
 edition = "2024"
+description = "Lightweight agent that collects system metrics and pushes them to Prometheus via remote write"
+repository = "https://github.com/sakti/agemon"
 
 [package.metadata.release]
 publish = false
 tag-name = "v{{version}}"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [dependencies]
 base64 = "0.23.1"
