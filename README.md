@@ -312,9 +312,9 @@ Each collection is encoded as one block. AgeMon handles a failed push almost the
 - A block that gets a `400`, `409`, `413`, `415` or `422` response is dropped, because a
   retry cannot succeed. The log shows a truncated snippet of the response body.
 - When the queue is larger than `--max-queue-bytes`, AgeMon drops the oldest blocks.
-- The queue is not written to disk. On `SIGTERM`/`SIGINT`, AgeMon attempts a best-effort
-  flush of queued blocks (unless retry backoff is active) before exiting; any remaining
-  queued blocks are lost on restart.
+- The queue is not written to disk. On `SIGTERM`/`SIGINT`, AgeMon spends at most 5 seconds
+  total waiting for an in-flight push and flushing queued blocks (skipped if retry backoff
+  is active) before exiting; any remaining queued blocks are lost on restart.
 
 The remote storage must accept old samples for late blocks to be stored.
 

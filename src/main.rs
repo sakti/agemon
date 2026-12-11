@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use metrics::{MetricSink, MetricsCollector, current_timestamp_millis};
-use push::{BasicAuth, PushClient};
+use push::{BasicAuth, PushClient, SHUTDOWN_BUDGET};
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -195,6 +195,15 @@ fn main() -> Result<()> {
 
     info!("starting agemon with interval: {}s", args.interval);
 
+    let mut shutdown_deadline: Option<Instant> = None;
+    let mut current_shutdown_deadline = || -> Option<Instant> {
+        if shutdown::requested() {
+            Some(*shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_BUDGET))
+        } else {
+            None
+        }
+    };
+
     execute_at_interval(
         || {
             let hostname = args
@@ -212,14 +221,15 @@ fn main() -> Result<()> {
             client.record_stats(&mut sink);
             let timeseries = sink.into_series();
             info!("collected {} metrics", timeseries.len());
-            client.push(timeseries)
+            client.push(timeseries, &mut current_shutdown_deadline)
         },
         interval,
         shutdown::requested,
     );
 
+    let deadline = shutdown_deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_BUDGET);
     info!("shutdown signal received; flushing queued blocks before exit");
-    client.flush_on_shutdown();
+    client.flush_on_shutdown(deadline);
     Ok(())
 }
 

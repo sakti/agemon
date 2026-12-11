@@ -1,6 +1,8 @@
 use std::{
     collections::VecDeque,
     io::Read,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -33,6 +35,12 @@ const BODY_LOG_LIMIT: usize = 512;
 /// Maximum number of queued blocks processed in a single flush cycle so
 /// draining a large backlog does not starve subsequent metric collections.
 const MAX_BLOCKS_PER_FLUSH: usize = 32;
+/// How often an in-flight push polls for a shutdown signal.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Maximum total time spent waiting on an in-flight push and flushing queued
+/// blocks after a shutdown signal arrives (well below systemd's 90s and
+/// Docker's 10s default stop timeouts).
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Credentials for HTTP Basic authentication.
 pub struct BasicAuth<'a> {
@@ -52,6 +60,9 @@ enum SendOutcome {
         reason: String,
         retry_after: Option<Duration>,
     },
+    /// The attempt was cut short because shutdown was requested and its grace
+    /// budget expired. The block stays queued without updating retry backoff.
+    Aborted,
 }
 
 /// FIFO queue of encoded blocks that the remote storage has not accepted yet.
@@ -186,6 +197,14 @@ impl PushQueue {
                         delay.as_secs()
                     ));
                 }
+                SendOutcome::Aborted => {
+                    warn!(
+                        "push aborted on shutdown; {} block(s) ({} bytes) remain queued",
+                        self.blocks.len(),
+                        self.bytes
+                    );
+                    return Ok(());
+                }
             }
             processed += 1;
             if self.backlog_active {
@@ -234,6 +253,7 @@ pub struct PushClient {
     client: Client,
     url: Url,
     auth_header: Option<HeaderValue>,
+    timeout: Duration,
     queue: PushQueue,
 }
 
@@ -272,6 +292,7 @@ impl PushClient {
             client,
             url,
             auth_header,
+            timeout,
             queue: PushQueue::new(max_queue_bytes),
         })
     }
@@ -284,8 +305,14 @@ impl PushClient {
     /// Adds the timeseries to the queue as one block, then sends the queue.
     ///
     /// Blocks that the remote storage could not receive stay in the queue and
-    /// are sent again, oldest first, on a subsequent call.
-    pub fn push(&mut self, timeseries: Vec<TimeSeries>) -> Result<()> {
+    /// are sent again, oldest first, on a subsequent call. If `shutdown_deadline`
+    /// returns `Some(deadline)` (shutdown was requested), any in-flight request is
+    /// bounded by `deadline` and no further blocks are started in this call.
+    pub fn push(
+        &mut self,
+        timeseries: Vec<TimeSeries>,
+        mut shutdown_deadline: impl FnMut() -> Option<Instant>,
+    ) -> Result<()> {
         let block = WriteRequest { timeseries }
             .encode_compressed()
             .map_err(|err| miette!("failed to encode write request: {}", err))?;
@@ -295,19 +322,39 @@ impl PushClient {
             client,
             url,
             auth_header,
+            timeout,
             queue,
         } = self;
         queue.flush(Instant::now, apply_jitter, |block| {
-            send_block(client, url, auth_header.as_ref(), block)
+            if shutdown_deadline().is_some() {
+                return SendOutcome::Aborted;
+            }
+            send_block_interruptible(
+                client,
+                url,
+                auth_header.as_ref(),
+                block,
+                *timeout,
+                &mut shutdown_deadline,
+            )
         })
     }
 
-    /// Attempts a best-effort flush of remaining queued blocks before process exit.
+    /// Attempts a best-effort flush of remaining queued blocks before process exit,
+    /// strictly bounded by `deadline`.
     ///
-    /// Skips network I/O if retry backoff is currently active so shutdown does not
-    /// stall against an unreachable endpoint.
-    pub fn flush_on_shutdown(&mut self) {
+    /// Skips network I/O if retry backoff is currently active or `deadline` has
+    /// already passed so shutdown never stalls past the stop timeout.
+    pub fn flush_on_shutdown(&mut self, deadline: Instant) {
         if self.queue.blocks.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!(
+                "shutdown budget exhausted; exiting with {} queued block(s) ({} bytes)",
+                self.queue.blocks.len(),
+                self.queue.bytes
+            );
             return;
         }
         if self.queue.is_backed_off(Instant::now()) {
@@ -323,10 +370,22 @@ impl PushClient {
             client,
             url,
             auth_header,
+            timeout,
             queue,
         } = self;
         if let Err(err) = queue.flush(Instant::now, apply_jitter, |block| {
-            send_block(client, url, auth_header.as_ref(), block)
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return SendOutcome::Aborted;
+            }
+            send_block_interruptible(
+                client,
+                url,
+                auth_header.as_ref(),
+                block,
+                (*timeout).min(remaining),
+                &mut || Some(deadline),
+            )
         }) {
             warn!("shutdown flush failed: {err}");
         } else if !queue.blocks.is_empty() {
@@ -350,14 +409,67 @@ fn read_body_snippet(mut reader: impl Read) -> String {
         .collect()
 }
 
+/// Runs `send_block` on a worker thread so the caller can abort waiting when a
+/// shutdown deadline arrives even if `request_timeout` is much longer.
+fn send_block_interruptible(
+    client: &Client,
+    url: &Url,
+    auth_header: Option<&HeaderValue>,
+    block: &[u8],
+    request_timeout: Duration,
+    shutdown_deadline: &mut impl FnMut() -> Option<Instant>,
+) -> SendOutcome {
+    let client = client.clone();
+    let url = url.clone();
+    let auth_header = auth_header.cloned();
+    let block = block.to_vec();
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    let handle = thread::spawn(move || {
+        let outcome = send_block(&client, &url, auth_header.as_ref(), &block, request_timeout);
+        let _ = tx.send(outcome);
+    });
+
+    loop {
+        let wait = match shutdown_deadline() {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    // Detach the stalled worker; process exit will terminate it.
+                    return SendOutcome::Aborted;
+                }
+                remaining.min(SHUTDOWN_POLL_INTERVAL)
+            }
+            None => SHUTDOWN_POLL_INTERVAL,
+        };
+
+        match rx.recv_timeout(wait) {
+            Ok(outcome) => {
+                let _ = handle.join();
+                return outcome;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                return SendOutcome::Retry {
+                    reason: "push worker exited unexpectedly".to_string(),
+                    retry_after: None,
+                };
+            }
+        }
+    }
+}
+
 fn send_block(
     client: &Client,
     url: &Url,
     auth_header: Option<&HeaderValue>,
     block: &[u8],
+    request_timeout: Duration,
 ) -> SendOutcome {
     let mut req = client
         .post(url.clone())
+        .timeout(request_timeout)
         .header(header::CONTENT_TYPE, CONTENT_TYPE)
         .header(header::CONTENT_ENCODING, "snappy")
         .header(HEADER_NAME_REMOTE_WRITE_VERSION, REMOTE_WRITE_VERSION_01)
@@ -820,7 +932,7 @@ mod tests {
         });
         let mut client = PushClient::new(&url, auth, 1024 * 1024, TIMEOUT).unwrap();
 
-        client.push(sample_timeseries()).unwrap();
+        client.push(sample_timeseries(), || None).unwrap();
         let (headers, body) = server.join().unwrap();
         let lower = headers.to_ascii_lowercase();
 
@@ -840,7 +952,7 @@ mod tests {
         );
         let mut client = PushClient::new(&url, None, 1024 * 1024, TIMEOUT).unwrap();
 
-        assert!(client.push(sample_timeseries()).is_err());
+        assert!(client.push(sample_timeseries(), || None).is_err());
         let _ = server.join().unwrap();
         assert_eq!(client.queue.blocks.len(), 1);
         assert_eq!(client.queue.failed_pushes, 1);
@@ -854,7 +966,7 @@ mod tests {
         );
         let mut client = PushClient::new(&url, None, 1024 * 1024, TIMEOUT).unwrap();
 
-        assert!(client.push(sample_timeseries()).is_ok());
+        assert!(client.push(sample_timeseries(), || None).is_ok());
         let _ = server.join().unwrap();
         assert!(client.queue.blocks.is_empty());
         assert_eq!(client.queue.dropped_blocks, 1);
@@ -872,8 +984,78 @@ mod tests {
         .unwrap();
         client.queue.enqueue(block);
 
-        client.flush_on_shutdown();
+        client.flush_on_shutdown(Instant::now() + Duration::from_secs(5));
         let _ = server.join().unwrap();
         assert!(client.queue.blocks.is_empty());
+    }
+
+    /// Starts a mock server that accepts one connection and never responds until
+    /// the returned release sender is dropped.
+    fn spawn_hanging_server() -> (String, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = release_rx.recv();
+        });
+        (format!("http://{addr}/api/v1/write"), release_tx, handle)
+    }
+
+    #[test]
+    fn test_push_aborts_hung_request_at_shutdown_deadline() {
+        let (url, release, server) = spawn_hanging_server();
+        let mut client = PushClient::new(&url, None, 1024 * 1024, Duration::from_secs(60)).unwrap();
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        let mut calls = 0usize;
+        let result = client.push(sample_timeseries(), || {
+            calls += 1;
+            // First check (before sending) returns None; once in flight, shutdown is active.
+            (calls > 1).then_some(deadline)
+        });
+        let elapsed = start.elapsed();
+
+        drop(release);
+        let _ = server.join();
+
+        assert!(result.is_ok());
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(client.queue.blocks.len(), 1);
+        assert_eq!(client.queue.failed_pushes, 0);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_respects_budget_when_server_hangs() {
+        let (url, release, server) = spawn_hanging_server();
+        let mut client = PushClient::new(&url, None, 1024 * 1024, Duration::from_secs(60)).unwrap();
+        let block = WriteRequest {
+            timeseries: sample_timeseries(),
+        }
+        .encode_compressed()
+        .unwrap();
+        client.queue.enqueue(block);
+
+        let start = Instant::now();
+        client.flush_on_shutdown(start + Duration::from_millis(250));
+        let elapsed = start.elapsed();
+
+        drop(release);
+        let _ = server.join();
+
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(client.queue.blocks.len(), 1);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_skips_when_budget_exhausted() {
+        let mut client = PushClient::new(URL, None, 1024 * 1024, TIMEOUT).unwrap();
+        client.queue.enqueue(vec![1, 2, 3]);
+
+        // Already expired deadline must return immediately without touching network.
+        client.flush_on_shutdown(Instant::now());
+        assert_eq!(client.queue.blocks.len(), 1);
+        assert_eq!(client.queue.failed_pushes, 0);
     }
 }
