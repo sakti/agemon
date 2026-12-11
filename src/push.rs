@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
-    time::{Duration, Instant},
+    io::Read,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -16,7 +17,7 @@ use reqwest::{
 };
 use tracing::{debug, info, warn};
 
-use crate::USER_AGENT;
+use crate::{USER_AGENT, metrics::MetricSink};
 
 /// First delay before a failed block is sent again. The delay doubles on each
 /// consecutive failure, up to `RETRY_MAX_INTERVAL` (same defaults as vmagent).
@@ -26,6 +27,9 @@ const RETRY_MAX_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
 /// Maximum number of response body characters to put in a log message.
 const BODY_LOG_LIMIT: usize = 512;
+/// Maximum number of queued blocks processed in a single flush cycle so
+/// draining a large backlog does not starve subsequent metric collections.
+const MAX_BLOCKS_PER_FLUSH: usize = 32;
 
 /// Result of one attempt to send a block.
 #[derive(Debug)]
@@ -51,6 +55,8 @@ struct PushQueue {
     max_bytes: usize,
     retry_delay: Duration,
     next_attempt: Option<Instant>,
+    dropped_blocks: u64,
+    failed_pushes: u64,
 }
 
 impl PushQueue {
@@ -61,6 +67,8 @@ impl PushQueue {
             max_bytes,
             retry_delay: RETRY_MIN_INTERVAL,
             next_attempt: None,
+            dropped_blocks: 0,
+            failed_pushes: 0,
         }
     }
 
@@ -68,7 +76,7 @@ impl PushQueue {
         self.bytes += block.len();
         self.blocks.push_back(block);
 
-        let mut dropped = 0usize;
+        let mut dropped = 0u64;
         while self.bytes > self.max_bytes && self.blocks.len() > 1 {
             if let Some(oldest) = self.blocks.pop_front() {
                 self.bytes -= oldest.len();
@@ -76,6 +84,7 @@ impl PushQueue {
             }
         }
         if dropped > 0 {
+            self.dropped_blocks += dropped;
             warn!(
                 "push queue is full ({} bytes max); dropped the {dropped} oldest block(s)",
                 self.max_bytes
@@ -89,11 +98,17 @@ impl PushQueue {
         }
     }
 
-    /// Sends the queued blocks, oldest first, until the queue is empty or an
-    /// attempt fails. A failed block stays in the queue for the next call.
-    fn flush(&mut self, now: Instant, mut send: impl FnMut(&[u8]) -> SendOutcome) -> Result<()> {
+    /// Sends queued blocks, oldest first, up to `MAX_BLOCKS_PER_FLUSH` per call,
+    /// until the queue is empty or an attempt fails. A failed block stays in the
+    /// queue for the next call.
+    fn flush(
+        &mut self,
+        mut now: impl FnMut() -> Instant,
+        mut jitter: impl FnMut(Duration) -> Duration,
+        mut send: impl FnMut(&[u8]) -> SendOutcome,
+    ) -> Result<()> {
         if let Some(next_attempt) = self.next_attempt
-            && now < next_attempt
+            && now() < next_attempt
         {
             debug!(
                 "retry backoff is active; {} block(s) stay in the queue",
@@ -103,11 +118,15 @@ impl PushQueue {
         }
 
         let backlog = self.blocks.len().saturating_sub(1);
+        let mut processed = 0usize;
 
-        while let Some(block) = self.blocks.front() {
+        while processed < MAX_BLOCKS_PER_FLUSH
+            && let Some(block) = self.blocks.front()
+        {
             match send(block) {
                 SendOutcome::Accepted => self.pop_front(),
                 SendOutcome::Rejected(reason) => {
+                    self.dropped_blocks += 1;
                     warn!("remote storage rejected a block; dropped it: {reason}");
                     self.pop_front();
                 }
@@ -115,10 +134,14 @@ impl PushQueue {
                     reason,
                     retry_after,
                 } => {
-                    let delay = retry_after
-                        .map(|d| d.min(RETRY_AFTER_MAX))
-                        .unwrap_or(self.retry_delay);
-                    self.next_attempt = Some(now + delay);
+                    self.failed_pushes += 1;
+                    let delay = match retry_after {
+                        Some(d) => d.min(RETRY_AFTER_MAX),
+                        None => jitter(self.retry_delay),
+                    };
+                    // Measure backoff from after the failed request finished so slow
+                    // timeouts do not consume the backoff window.
+                    self.next_attempt = Some(now() + delay);
                     self.retry_delay = (self.retry_delay * 2).min(RETRY_MAX_INTERVAL);
                     return Err(miette!(
                         "push failed: {reason}; {} block(s) queued ({} bytes), next attempt in {}s or later",
@@ -128,16 +151,41 @@ impl PushQueue {
                     ));
                 }
             }
+            processed += 1;
             // The remote storage gave a final answer, thus it is reachable again.
             self.retry_delay = RETRY_MIN_INTERVAL;
             self.next_attempt = None;
         }
 
-        if backlog > 0 {
+        if backlog > 0 && self.blocks.is_empty() {
             info!("push queue is empty again; processed {backlog} queued block(s)");
+        } else if !self.blocks.is_empty() {
+            debug!(
+                "flushed {processed} block(s); {} block(s) remain in the queue",
+                self.blocks.len()
+            );
         }
         Ok(())
     }
+}
+
+/// Adds up to 25% positive jitter to `base` using wall-clock nanoseconds to
+/// spread out synchronized retries across hosts.
+fn apply_jitter(base: Duration) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    add_jitter(base, nanos)
+}
+
+fn add_jitter(base: Duration, entropy: u32) -> Duration {
+    let max_extra_ms = (base.as_millis() / 4) as u64;
+    if max_extra_ms == 0 {
+        return base;
+    }
+    let extra_ms = u64::from(entropy) % (max_extra_ms + 1);
+    base + Duration::from_millis(extra_ms)
 }
 
 pub struct PushClient {
@@ -153,16 +201,23 @@ impl PushClient {
         username: Option<&str>,
         password: Option<&str>,
         max_queue_bytes: usize,
+        timeout: Duration,
     ) -> Result<Self> {
         let url = url.parse::<Url>().into_diagnostic()?;
 
         let client = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()
             .into_diagnostic()?;
 
         let auth_header = match (username, password) {
             (Some(username), Some(password)) => {
+                if url.scheme() != "https" {
+                    warn!(
+                        "sending Basic authentication credentials over non-HTTPS scheme ({})",
+                        url.scheme()
+                    );
+                }
                 let credentials = STANDARD.encode(format!("{username}:{password}"));
                 let mut value: HeaderValue =
                     format!("Basic {credentials}").parse().into_diagnostic()?;
@@ -178,6 +233,20 @@ impl PushClient {
             auth_header,
             queue: PushQueue::new(max_queue_bytes),
         })
+    }
+
+    /// Records self-observability metrics for the push queue into `sink`.
+    pub fn record_stats(&self, sink: &mut MetricSink) {
+        sink.record("agemon_push_queue_bytes", self.queue.bytes as f64);
+        sink.record("agemon_push_queue_blocks", self.queue.blocks.len() as f64);
+        sink.record(
+            "agemon_push_dropped_blocks_total",
+            self.queue.dropped_blocks as f64,
+        );
+        sink.record(
+            "agemon_push_failures_total",
+            self.queue.failed_pushes as f64,
+        );
     }
 
     /// Adds the timeseries to the queue as one block, then sends the queue.
@@ -196,10 +265,21 @@ impl PushClient {
             auth_header,
             queue,
         } = self;
-        queue.flush(Instant::now(), |block| {
+        queue.flush(Instant::now, apply_jitter, |block| {
             send_block(client, url, auth_header.as_ref(), block)
         })
     }
+}
+
+fn read_body_snippet(mut reader: impl Read) -> String {
+    let mut buf = Vec::new();
+    let max_bytes = (BODY_LOG_LIMIT * 4) as u64;
+    let _ = reader.by_ref().take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .trim()
+        .chars()
+        .take(BODY_LOG_LIMIT)
+        .collect()
 }
 
 fn send_block(
@@ -241,13 +321,7 @@ fn send_block(
         .get(header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after);
-    let body: String = response
-        .text()
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(BODY_LOG_LIMIT)
-        .collect();
+    let body = read_body_snippet(response);
     let reason = format!("status {status}; response body: {body:?}");
 
     if is_rejection(status) {
@@ -261,12 +335,15 @@ fn send_block(
 }
 
 /// Status codes for which the block is dropped, because the remote storage will
-/// not accept the same block on a retry (same set as vmagent). All other
-/// non-2xx codes are retried.
+/// not accept the same block on a retry. All other non-2xx codes are retried.
 fn is_rejection(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        StatusCode::BAD_REQUEST
+            | StatusCode::CONFLICT
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
     )
 }
 
@@ -277,9 +354,23 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::Cell,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use prometheus_remote_write::{Label, Sample};
+
     use super::*;
 
     const URL: &str = "http://localhost:9090/api/v1/write";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn no_jitter(d: Duration) -> Duration {
+        d
+    }
 
     fn retry() -> SendOutcome {
         SendOutcome::Retry {
@@ -288,14 +379,67 @@ mod tests {
         }
     }
 
+    fn sample_timeseries() -> Vec<TimeSeries> {
+        vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".to_string(),
+                    value: "agemon_test".to_string(),
+                },
+                Label {
+                    name: "hostname".to_string(),
+                    value: "testhost".to_string(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 1.0,
+                timestamp: 1000,
+            }],
+        }]
+    }
+
+    /// Starts a one-shot HTTP server on localhost, reads one request (headers + body),
+    /// sends `response`, and returns the captured request lines + raw body.
+    fn spawn_mock_server(
+        response: &'static str,
+    ) -> (String, thread::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                headers.push_str(&line);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            (headers, body)
+        });
+        (format!("http://{addr}/api/v1/write"), handle)
+    }
+
     #[test]
     fn test_new_rejects_invalid_url() {
-        assert!(PushClient::new("not a url", None, None, 0).is_err());
+        assert!(PushClient::new("not a url", None, None, 0, TIMEOUT).is_err());
     }
 
     #[test]
     fn test_new_builds_basic_auth_header() {
-        let client = PushClient::new(URL, Some("user"), Some("pass"), 0).unwrap();
+        let client = PushClient::new(URL, Some("user"), Some("pass"), 0, TIMEOUT).unwrap();
         let auth = client.auth_header.expect("auth header should be set");
         assert_eq!(auth.to_str().unwrap(), "Basic dXNlcjpwYXNz");
         assert!(auth.is_sensitive());
@@ -303,7 +447,7 @@ mod tests {
 
     #[test]
     fn test_new_skips_auth_without_password() {
-        let client = PushClient::new(URL, Some("user"), None, 0).unwrap();
+        let client = PushClient::new(URL, Some("user"), None, 0, TIMEOUT).unwrap();
         assert!(client.auth_header.is_none());
     }
 
@@ -314,11 +458,16 @@ mod tests {
         queue.enqueue(vec![2]);
         queue.enqueue(vec![3]);
 
+        let now = Instant::now();
         let mut sent = Vec::new();
-        let result = queue.flush(Instant::now(), |block| {
-            sent.push(block.to_vec());
-            SendOutcome::Accepted
-        });
+        let result = queue.flush(
+            || now,
+            no_jitter,
+            |block| {
+                sent.push(block.to_vec());
+                SendOutcome::Accepted
+            },
+        );
 
         assert!(result.is_ok());
         assert_eq!(sent, [vec![1], vec![2], vec![3]]);
@@ -332,15 +481,21 @@ mod tests {
         queue.enqueue(vec![1]);
         queue.enqueue(vec![2]);
 
+        let now = Instant::now();
         let mut attempts = 0;
-        let result = queue.flush(Instant::now(), |_| {
-            attempts += 1;
-            retry()
-        });
+        let result = queue.flush(
+            || now,
+            no_jitter,
+            |_| {
+                attempts += 1;
+                retry()
+            },
+        );
 
         assert!(result.is_err());
         assert_eq!(attempts, 1);
         assert_eq!(queue.blocks, [vec![1], vec![2]]);
+        assert_eq!(queue.failed_pushes, 1);
     }
 
     #[test]
@@ -349,20 +504,26 @@ mod tests {
         queue.enqueue(vec![1]);
         queue.enqueue(vec![2]);
 
+        let now = Instant::now();
         let mut sent = Vec::new();
-        let result = queue.flush(Instant::now(), |block| {
-            sent.push(block.to_vec());
-            if block == [1] {
-                SendOutcome::Rejected("bad".to_string())
-            } else {
-                SendOutcome::Accepted
-            }
-        });
+        let result = queue.flush(
+            || now,
+            no_jitter,
+            |block| {
+                sent.push(block.to_vec());
+                if block == [1] {
+                    SendOutcome::Rejected("bad".to_string())
+                } else {
+                    SendOutcome::Accepted
+                }
+            },
+        );
 
         assert!(result.is_ok());
         assert_eq!(sent, [vec![1], vec![2]]);
         assert!(queue.blocks.is_empty());
         assert!(queue.next_attempt.is_none());
+        assert_eq!(queue.dropped_blocks, 1);
     }
 
     #[test]
@@ -371,31 +532,62 @@ mod tests {
         queue.enqueue(vec![1]);
         let start = Instant::now();
 
-        assert!(queue.flush(start, |_| retry()).is_err());
+        assert!(queue.flush(|| start, no_jitter, |_| retry()).is_err());
         assert_eq!(queue.next_attempt, Some(start + RETRY_MIN_INTERVAL));
         assert_eq!(queue.retry_delay, RETRY_MIN_INTERVAL * 2);
 
         // Not due yet: no attempt.
         let mut attempts = 0;
-        let result = queue.flush(start + Duration::from_millis(500), |_| {
-            attempts += 1;
-            SendOutcome::Accepted
-        });
+        let result = queue.flush(
+            || start + Duration::from_millis(500),
+            no_jitter,
+            |_| {
+                attempts += 1;
+                SendOutcome::Accepted
+            },
+        );
         assert!(result.is_ok());
         assert_eq!(attempts, 0);
         assert_eq!(queue.blocks.len(), 1);
 
         // Due: second failure uses the doubled delay.
         let second = start + Duration::from_secs(1);
-        assert!(queue.flush(second, |_| retry()).is_err());
+        assert!(queue.flush(|| second, no_jitter, |_| retry()).is_err());
         assert_eq!(queue.next_attempt, Some(second + RETRY_MIN_INTERVAL * 2));
 
         // Success sets the backoff to its initial state.
         let third = second + Duration::from_secs(2);
-        assert!(queue.flush(third, |_| SendOutcome::Accepted).is_ok());
+        assert!(
+            queue
+                .flush(|| third, no_jitter, |_| SendOutcome::Accepted)
+                .is_ok()
+        );
         assert_eq!(queue.retry_delay, RETRY_MIN_INTERVAL);
         assert!(queue.next_attempt.is_none());
         assert!(queue.blocks.is_empty());
+    }
+
+    #[test]
+    fn test_backoff_measured_after_slow_request_finishes() {
+        let mut queue = PushQueue::new(1024);
+        queue.enqueue(vec![1]);
+        let start = Instant::now();
+        let clock = Cell::new(start);
+
+        let res = queue.flush(
+            || clock.get(),
+            no_jitter,
+            |_| {
+                // Simulate a 30s HTTP timeout before returning Retry.
+                clock.set(start + Duration::from_secs(30));
+                retry()
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            queue.next_attempt,
+            Some(start + Duration::from_secs(30) + RETRY_MIN_INTERVAL)
+        );
     }
 
     #[test]
@@ -404,7 +596,7 @@ mod tests {
         queue.enqueue(vec![1]);
         let mut now = Instant::now();
         for _ in 0..20 {
-            assert!(queue.flush(now, |_| retry()).is_err());
+            assert!(queue.flush(|| now, no_jitter, |_| retry()).is_err());
             now = queue.next_attempt.unwrap();
         }
         assert_eq!(queue.retry_delay, RETRY_MAX_INTERVAL);
@@ -421,12 +613,38 @@ mod tests {
             retry_after: Some(Duration::from_secs(secs)),
         };
 
-        assert!(queue.flush(now, |_| outcome(120)).is_err());
+        assert!(queue.flush(|| now, no_jitter, |_| outcome(120)).is_err());
         assert_eq!(queue.next_attempt, Some(now + Duration::from_secs(120)));
 
         let later = now + Duration::from_secs(120);
-        assert!(queue.flush(later, |_| outcome(u64::MAX)).is_err());
+        assert!(
+            queue
+                .flush(|| later, no_jitter, |_| outcome(u64::MAX))
+                .is_err()
+        );
         assert_eq!(queue.next_attempt, Some(later + RETRY_AFTER_MAX));
+    }
+
+    #[test]
+    fn test_flush_caps_blocks_per_call() {
+        let mut queue = PushQueue::new(1024 * 1024);
+        for i in 0..(MAX_BLOCKS_PER_FLUSH + 5) {
+            queue.enqueue(vec![i as u8]);
+        }
+
+        let now = Instant::now();
+        let mut sent = 0;
+        let result = queue.flush(
+            || now,
+            no_jitter,
+            |_| {
+                sent += 1;
+                SendOutcome::Accepted
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(sent, MAX_BLOCKS_PER_FLUSH);
+        assert_eq!(queue.blocks.len(), 5);
     }
 
     #[test]
@@ -438,6 +656,7 @@ mod tests {
 
         assert_eq!(queue.blocks, [vec![2, 2], vec![3, 3]]);
         assert_eq!(queue.bytes, 4);
+        assert_eq!(queue.dropped_blocks, 1);
     }
 
     #[test]
@@ -448,14 +667,15 @@ mod tests {
 
         assert_eq!(queue.blocks, [vec![2, 2, 2]]);
         assert_eq!(queue.bytes, 3);
+        assert_eq!(queue.dropped_blocks, 1);
     }
 
     #[test]
-    fn test_only_400_409_415_are_rejections() {
-        for code in [400, 409, 415] {
+    fn test_rejection_status_codes() {
+        for code in [400, 409, 413, 415, 422] {
             assert!(is_rejection(StatusCode::from_u16(code).unwrap()), "{code}");
         }
-        for code in [401, 403, 404, 408, 413, 429, 500, 502, 503] {
+        for code in [401, 403, 404, 408, 429, 500, 502, 503] {
             assert!(!is_rejection(StatusCode::from_u16(code).unwrap()), "{code}");
         }
     }
@@ -465,5 +685,69 @@ mod tests {
         assert_eq!(parse_retry_after(" 30 "), Some(Duration::from_secs(30)));
         assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
         assert_eq!(parse_retry_after("-1"), None);
+    }
+
+    #[test]
+    fn test_add_jitter_bounded() {
+        let base = Duration::from_secs(4);
+        for entropy in [0, 1, 500, 999, 1000, u32::MAX] {
+            let jittered = add_jitter(base, entropy);
+            assert!(jittered >= base);
+            assert!(jittered <= Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn test_read_body_snippet_truncates_large_payloads() {
+        let huge = "a".repeat(BODY_LOG_LIMIT * 10);
+        let snippet = read_body_snippet(huge.as_bytes());
+        assert_eq!(snippet.len(), BODY_LOG_LIMIT);
+    }
+
+    #[test]
+    fn test_push_http_sends_remote_write_headers_and_snappy_body() {
+        let (url, server) =
+            spawn_mock_server("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let mut client =
+            PushClient::new(&url, Some("alice"), Some("secret"), 1024 * 1024, TIMEOUT).unwrap();
+
+        client.push(sample_timeseries()).unwrap();
+        let (headers, body) = server.join().unwrap();
+        let lower = headers.to_ascii_lowercase();
+
+        assert!(headers.starts_with("POST /api/v1/write HTTP/1.1\r\n"));
+        assert!(lower.contains("content-type: application/x-protobuf\r\n"));
+        assert!(lower.contains("content-encoding: snappy\r\n"));
+        assert!(lower.contains("x-prometheus-remote-write-version: 0.1.0\r\n"));
+        assert!(lower.contains("authorization: basic ywxpy2u6c2vjcmv0\r\n"));
+        assert!(!body.is_empty());
+        assert!(client.queue.blocks.is_empty());
+    }
+
+    #[test]
+    fn test_push_http_503_with_retry_after_queues_block() {
+        let (url, server) = spawn_mock_server(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 45\r\nContent-Length: 4\r\n\r\nbusy",
+        );
+        let mut client = PushClient::new(&url, None, None, 1024 * 1024, TIMEOUT).unwrap();
+
+        assert!(client.push(sample_timeseries()).is_err());
+        let _ = server.join().unwrap();
+        assert_eq!(client.queue.blocks.len(), 1);
+        assert_eq!(client.queue.failed_pushes, 1);
+        assert!(client.queue.next_attempt.is_some());
+    }
+
+    #[test]
+    fn test_push_http_413_drops_block() {
+        let (url, server) = spawn_mock_server(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large",
+        );
+        let mut client = PushClient::new(&url, None, None, 1024 * 1024, TIMEOUT).unwrap();
+
+        assert!(client.push(sample_timeseries()).is_ok());
+        let _ = server.join().unwrap();
+        assert!(client.queue.blocks.is_empty());
+        assert_eq!(client.queue.dropped_blocks, 1);
     }
 }
