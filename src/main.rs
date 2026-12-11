@@ -15,14 +15,19 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use metrics::{MetricSink, MetricsCollector, current_timestamp_millis};
-use push::PushClient;
+use push::{BasicAuth, PushClient};
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
 mod shutdown {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use tracing::warn;
 
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -37,8 +42,14 @@ mod shutdown {
             action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
             action.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            for (name, sig) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
+                if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+                    warn!(
+                        "failed to install {name} handler: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+            }
         }
     }
 
@@ -115,12 +126,10 @@ struct Args {
     push_timeout: u64,
 }
 
-fn execute_at_interval<F>(mut task: F, interval_secs: u64, mut should_stop: impl FnMut() -> bool)
+fn execute_at_interval<F>(mut task: F, interval: Duration, mut should_stop: impl FnMut() -> bool)
 where
     F: FnMut() -> Result<()>,
 {
-    let interval = Duration::from_secs(interval_secs);
-
     while !should_stop() {
         let start = Instant::now();
 
@@ -158,21 +167,30 @@ fn main() -> Result<()> {
         Some(path) => Some(read_password_file(path)?),
         None => args.password.clone(),
     };
-    match (&args.username, &password) {
-        (Some(_), None) => warn!("username set without a password; pushing without authentication"),
-        (None, Some(_)) => warn!("password set without a username; pushing without authentication"),
-        _ => {}
-    }
+    let auth = match (args.username.as_deref(), password.as_deref()) {
+        (Some(username), Some(password)) => Some(BasicAuth { username, password }),
+        (Some(_), None) => {
+            warn!("username set without a password; pushing without authentication");
+            None
+        }
+        (None, Some(_)) => {
+            warn!("password set without a username; pushing without authentication");
+            None
+        }
+        (None, None) => None,
+    };
 
-    let mut collector = MetricsCollector::new()
+    let interval = Duration::from_secs(args.interval);
+    let push_timeout = Duration::from_secs(args.push_timeout);
+
+    let mut collector = MetricsCollector::new(args.top_processes)
         .into_diagnostic()
         .wrap_err("failed to initialize system metric sources")?;
     let mut client = PushClient::new(
         &args.remote_write_url,
-        args.username.as_deref(),
-        password.as_deref(),
+        auth,
         args.max_queue_bytes,
-        Duration::from_secs(args.push_timeout),
+        push_timeout,
     )?;
 
     info!("starting agemon with interval: {}s", args.interval);
@@ -196,11 +214,12 @@ fn main() -> Result<()> {
             info!("collected {} metrics", timeseries.len());
             client.push(timeseries)
         },
-        args.interval,
+        interval,
         shutdown::requested,
     );
 
-    info!("shutdown signal received; exiting");
+    info!("shutdown signal received; flushing queued blocks before exit");
+    client.flush_on_shutdown();
     Ok(())
 }
 
@@ -248,7 +267,7 @@ mod tests {
                 runs.set(runs.get() + 1);
                 Ok(())
             },
-            60,
+            Duration::from_secs(60),
             || runs.get() >= 1,
         );
         assert_eq!(runs.get(), 1);

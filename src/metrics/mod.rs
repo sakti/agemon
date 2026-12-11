@@ -8,7 +8,10 @@ mod procfs;
 mod system;
 mod temperature;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use prometheus_remote_write::{LABEL_NAME, Label, Sample, TimeSeries};
 use sysinfo::{
@@ -54,8 +57,9 @@ impl<'a> MetricSink<'a> {
             });
         }
         // Prometheus Remote Write requires label names to be sorted lexicographically
-        // with no duplicates.
-        labels.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        // with no duplicates. A stable sort ensures `__name__` and `hostname` (inserted
+        // first) always win over any conflicting extra label.
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
         labels.dedup_by(|a, b| a.name == b.name);
         self.series.push(TimeSeries {
             labels,
@@ -85,9 +89,38 @@ impl<'a> MetricSink<'a> {
         value
     }
 
+    /// Returns the collected series, dropping any duplicate label sets across the
+    /// whole batch so a single `WriteRequest` never triggers duplicate-series rejections.
     pub fn into_series(self) -> Vec<TimeSeries> {
-        self.series
+        let mut seen = HashSet::with_capacity(self.series.len());
+        let mut deduped = Vec::with_capacity(self.series.len());
+        for ts in self.series {
+            let key: Vec<(String, String)> = ts
+                .labels
+                .iter()
+                .map(|l| (l.name.clone(), l.value.clone()))
+                .collect();
+            if seen.insert(key) {
+                deduped.push(ts);
+            } else {
+                tracing::debug!("dropping duplicate time series: {:?}", ts.labels);
+            }
+        }
+        deduped
     }
+}
+
+fn process_refresh_kind(top_processes: usize) -> ProcessRefreshKind {
+    let mut kind = ProcessRefreshKind::nothing().with_disk_usage();
+    if top_processes > 0 {
+        kind = kind
+            .with_cpu()
+            .with_memory()
+            // Read once per process: names the process when its name is a
+            // generic thread name (see `process::label_name`).
+            .with_exe(UpdateKind::OnlyIfNotSet);
+    }
+    kind
 }
 
 /// Collects host metrics, retaining the source handles and refresh timing across samples.
@@ -103,14 +136,14 @@ impl MetricsCollector {
     /// Creates the handles and performs the initial refresh. Blocks for
     /// `MINIMUM_CPU_UPDATE_INTERVAL` so the first collection's CPU usage is
     /// computed over a valid window instead of reading as 0.
-    pub fn new() -> Result<Self, sysinfo::Error> {
+    pub fn new(top_processes: usize) -> Result<Self, sysinfo::Error> {
         let mut sys = System::new()?;
         sys.refresh_memory_specifics(MemoryRefreshKind::everything());
         sys.refresh_cpu_usage();
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_disk_usage().with_cpu(),
+            process_refresh_kind(top_processes),
         );
         let last_refresh = Instant::now();
         let sources = Self {
@@ -129,17 +162,11 @@ impl MetricsCollector {
         self.sys
             .refresh_memory_specifics(MemoryRefreshKind::everything());
         self.sys.refresh_cpu_usage();
-        let mut proc_kind = ProcessRefreshKind::nothing().with_disk_usage();
-        if top_processes > 0 {
-            proc_kind = proc_kind
-                .with_cpu()
-                .with_memory()
-                // Read once per process: names the process when its name is a
-                // generic thread name (see `process::label_name`).
-                .with_exe(UpdateKind::OnlyIfNotSet);
-        }
-        self.sys
-            .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, proc_kind);
+        self.sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            process_refresh_kind(top_processes),
+        );
         self.disks.refresh(true);
         self.networks.refresh(true);
         self.components.refresh(true);
@@ -178,11 +205,14 @@ impl MetricsCollector {
     }
 }
 
-pub fn current_timestamp_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+pub fn unix_timestamp() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as i64
+}
+
+pub fn current_timestamp_millis() -> i64 {
+    unix_timestamp().as_millis() as i64
 }
 
 #[cfg(test)]
@@ -273,14 +303,14 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_returns_nonempty() {
-        let mut collector = MetricsCollector::new().unwrap();
+        let mut collector = MetricsCollector::new(10).unwrap();
         let timeseries = collector.collect("testhost", 10);
         assert!(!timeseries.is_empty());
     }
 
     #[test]
     fn test_collect_metrics_all_have_hostname() {
-        let mut collector = MetricsCollector::new().unwrap();
+        let mut collector = MetricsCollector::new(0).unwrap();
         let timeseries = collector.collect("testhost", 0);
         for ts in &timeseries {
             assert!(
@@ -293,7 +323,7 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_all_have_name() {
-        let mut collector = MetricsCollector::new().unwrap();
+        let mut collector = MetricsCollector::new(0).unwrap();
         let timeseries = collector.collect("testhost", 0);
         for ts in &timeseries {
             assert!(
@@ -306,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_collect_metrics_with_processes_disabled() {
-        let mut collector = MetricsCollector::new().unwrap();
+        let mut collector = MetricsCollector::new(0).unwrap();
         let timeseries = collector.collect("testhost", 0);
         let process_metrics = find_metric(&timeseries, "agemon_process_cpu_usage_percent");
         assert!(process_metrics.is_empty());
@@ -318,16 +348,38 @@ mod tests {
         sink.record_with(
             "agemon_test",
             1.0,
-            &[("z_label", "1"), ("a_label", "2"), ("a_label", "dup")],
+            &[
+                ("z_label", "1"),
+                ("hostname", "override"),
+                (LABEL_NAME, "override"),
+                ("a_label", "first"),
+                ("a_label", "second"),
+            ],
         );
         let series = sink.into_series();
         let names: Vec<_> = series[0].labels.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["__name__", "a_label", "hostname", "z_label"]);
+        assert_eq!(get_label_value(&series[0], LABEL_NAME), Some("agemon_test"));
+        assert_eq!(get_label_value(&series[0], "hostname"), Some("testhost"));
+        assert_eq!(get_label_value(&series[0], "a_label"), Some("first"));
+    }
+
+    #[test]
+    fn test_into_series_deduplicates_identical_series() {
+        let mut sink = MetricSink::new(1000, "testhost");
+        sink.record_with("agemon_disk_total_bytes", 100.0, &[("mount_point", "/")]);
+        sink.record_with("agemon_disk_total_bytes", 200.0, &[("mount_point", "/")]);
+        sink.record_with("agemon_disk_total_bytes", 300.0, &[("mount_point", "/var")]);
+
+        let series = sink.into_series();
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].samples[0].value, 100.0);
+        assert_eq!(series[1].samples[0].value, 300.0);
     }
 
     #[test]
     fn test_collect_metrics_have_sorted_unique_labels() {
-        let mut collector = MetricsCollector::new().unwrap();
+        let mut collector = MetricsCollector::new(5).unwrap();
         let timeseries = collector.collect("testhost", 5);
         for ts in &timeseries {
             let names: Vec<_> = ts.labels.iter().map(|l| l.name.as_str()).collect();

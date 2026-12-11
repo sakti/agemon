@@ -127,77 +127,81 @@ fn collect_kernel_stats(sink: &mut MetricSink) {
     }
 }
 
+fn record_psi_record(sink: &mut MetricSink, names: [&str; 4], record: &procfs::PressureRecord) {
+    sink.record(names[0], record.avg10.into());
+    sink.record(names[1], record.avg60.into());
+    sink.record(names[2], record.avg300.into());
+    sink.record(names[3], record.total as f64 / MICROS_PER_SEC);
+}
+
 fn collect_psi(sink: &mut MetricSink) {
     if let Some(psi) = sink.record_source("/proc/pressure/cpu", procfs::CpuPressure::current()) {
-        sink.record("agemon_psi_cpu_some_avg10", psi.some.avg10.into());
-        sink.record("agemon_psi_cpu_some_avg60", psi.some.avg60.into());
-        sink.record("agemon_psi_cpu_some_avg300", psi.some.avg300.into());
-        sink.record(
-            "agemon_psi_cpu_some_seconds_total",
-            psi.some.total as f64 / MICROS_PER_SEC,
+        record_psi_record(
+            sink,
+            [
+                "agemon_psi_cpu_some_avg10",
+                "agemon_psi_cpu_some_avg60",
+                "agemon_psi_cpu_some_avg300",
+                "agemon_psi_cpu_some_seconds_total",
+            ],
+            &psi.some,
         );
     }
 
     if let Some(psi) =
         sink.record_source("/proc/pressure/memory", procfs::MemoryPressure::current())
     {
-        for ([avg10, avg60, avg300, total], record) in [
-            (
-                [
-                    "agemon_psi_memory_some_avg10",
-                    "agemon_psi_memory_some_avg60",
-                    "agemon_psi_memory_some_avg300",
-                    "agemon_psi_memory_some_seconds_total",
-                ],
-                &psi.some,
-            ),
-            (
-                [
-                    "agemon_psi_memory_full_avg10",
-                    "agemon_psi_memory_full_avg60",
-                    "agemon_psi_memory_full_avg300",
-                    "agemon_psi_memory_full_seconds_total",
-                ],
-                &psi.full,
-            ),
-        ] {
-            sink.record(avg10, record.avg10.into());
-            sink.record(avg60, record.avg60.into());
-            sink.record(avg300, record.avg300.into());
-            sink.record(total, record.total as f64 / MICROS_PER_SEC);
-        }
+        record_psi_record(
+            sink,
+            [
+                "agemon_psi_memory_some_avg10",
+                "agemon_psi_memory_some_avg60",
+                "agemon_psi_memory_some_avg300",
+                "agemon_psi_memory_some_seconds_total",
+            ],
+            &psi.some,
+        );
+        record_psi_record(
+            sink,
+            [
+                "agemon_psi_memory_full_avg10",
+                "agemon_psi_memory_full_avg60",
+                "agemon_psi_memory_full_avg300",
+                "agemon_psi_memory_full_seconds_total",
+            ],
+            &psi.full,
+        );
     }
 
     if let Some(psi) = sink.record_source("/proc/pressure/io", procfs::IoPressure::current()) {
-        for ([avg10, avg60, avg300, total], record) in [
-            (
-                [
-                    "agemon_psi_io_some_avg10",
-                    "agemon_psi_io_some_avg60",
-                    "agemon_psi_io_some_avg300",
-                    "agemon_psi_io_some_seconds_total",
-                ],
-                &psi.some,
-            ),
-            (
-                [
-                    "agemon_psi_io_full_avg10",
-                    "agemon_psi_io_full_avg60",
-                    "agemon_psi_io_full_avg300",
-                    "agemon_psi_io_full_seconds_total",
-                ],
-                &psi.full,
-            ),
-        ] {
-            sink.record(avg10, record.avg10.into());
-            sink.record(avg60, record.avg60.into());
-            sink.record(avg300, record.avg300.into());
-            sink.record(total, record.total as f64 / MICROS_PER_SEC);
-        }
+        record_psi_record(
+            sink,
+            [
+                "agemon_psi_io_some_avg10",
+                "agemon_psi_io_some_avg60",
+                "agemon_psi_io_some_avg300",
+                "agemon_psi_io_some_seconds_total",
+            ],
+            &psi.some,
+        );
+        record_psi_record(
+            sink,
+            [
+                "agemon_psi_io_full_avg10",
+                "agemon_psi_io_full_avg60",
+                "agemon_psi_io_full_avg300",
+                "agemon_psi_io_full_seconds_total",
+            ],
+            &psi.full,
+        );
     }
 }
 
 /// Parses `/proc/meminfo` fields into bytes (fields suffixed with `kB` are multiplied by 1024).
+///
+/// Parsed directly rather than via `procfs::Meminfo::current()` for the same reason as
+/// `parse_snmp`: kernel configs and older/newer kernels omit or add fields, whereas direct
+/// lookup keeps collecting the fields that exist and is unit-testable with fixtures.
 fn parse_meminfo(contents: &str) -> HashMap<&str, f64> {
     let mut values = HashMap::new();
     for line in contents.lines() {

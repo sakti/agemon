@@ -111,6 +111,9 @@ Note: On Linux, `agemon_disk_io_*_bytes_per_sec` reads `/proc/<pid>/io`, which t
 | `agemon_push_queue_blocks` | gauge | - | Current number of blocks queued for retry |
 | `agemon_push_dropped_blocks_total` | counter | - | Blocks dropped due to queue overflow or permanent HTTP rejection |
 | `agemon_push_failures_total` | counter | - | Failed push attempts that triggered a retry |
+| `agemon_push_last_success_timestamp_seconds` | gauge | - | Unix timestamp of the last accepted push (emitted once at least one push succeeds) |
+
+The `agemon_push_*` metrics reflect the push queue state just before the current cycle's push, and the `*_total` counters reset to `0` on process restart.
 
 ### Processes
 
@@ -309,7 +312,9 @@ Each collection is encoded as one block. AgeMon handles a failed push almost the
 - A block that gets a `400`, `409`, `413`, `415` or `422` response is dropped, because a
   retry cannot succeed. The log shows a truncated snippet of the response body.
 - When the queue is larger than `--max-queue-bytes`, AgeMon drops the oldest blocks.
-- The queue is not written to disk. A restart loses the queued blocks.
+- The queue is not written to disk. On `SIGTERM`/`SIGINT`, AgeMon attempts a best-effort
+  flush of queued blocks (unless retry backoff is active) before exiting; any remaining
+  queued blocks are lost on restart.
 
 The remote storage must accept old samples for late blocks to be stored.
 
