@@ -92,7 +92,10 @@ pub fn collect_io(sys: &System, elapsed: Duration, sink: &mut MetricSink) {
         .filter(|p| p.thread_kind().is_none())
         .map(|p| p.disk_usage())
         .fold((0u64, 0u64), |(r, w), u| {
-            (r + u.read_bytes, w + u.written_bytes)
+            (
+                r.saturating_add(u.read_bytes),
+                w.saturating_add(u.written_bytes),
+            )
         });
 
     let secs = elapsed.as_secs_f64();
