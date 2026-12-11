@@ -10,5 +10,17 @@ ExecStart=/usr/local/bin/agemon
 Restart=on-failure
 RestartSec=5s
 
+# Hardening
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+
 [Install]
 WantedBy=multi-user.target

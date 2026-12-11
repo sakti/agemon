@@ -19,6 +19,15 @@ jobs:
       - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31.10.6
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - run: nix build
-      - run: nix build .#deb --print-build-logs
       - run: nix flake check --print-build-logs
+      - run: nix build .#deb --print-build-logs
+      - run: nix build .#docker --print-build-logs
+
+  macos-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
