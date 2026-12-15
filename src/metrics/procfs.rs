@@ -134,8 +134,24 @@ fn record_psi_record(sink: &mut MetricSink, names: [&str; 4], record: &procfs::P
     sink.record(names[3], record.total as f64 / MICROS_PER_SEC);
 }
 
+/// Parses the `some` record of `/proc/pressure/cpu`.
+///
+/// Kernels older than 5.13 write only the `some` line for CPU, so
+/// `procfs::CpuPressure` (which requires a `full` line too) fails on them.
+fn parse_cpu_pressure(contents: &str) -> procfs::ProcResult<procfs::PressureRecord> {
+    let line = contents
+        .lines()
+        .find(|line| line.starts_with("some "))
+        .ok_or(procfs::ProcError::Incomplete(None))?;
+    procfs::parse_pressure_record(line)
+}
+
 fn collect_psi(sink: &mut MetricSink) {
-    if let Some(psi) = sink.record_source("/proc/pressure/cpu", procfs::CpuPressure::current()) {
+    const CPU_SOURCE: &str = "/proc/pressure/cpu";
+    let cpu = fs::read_to_string(CPU_SOURCE)
+        .map_err(procfs::ProcError::from)
+        .and_then(|contents| parse_cpu_pressure(&contents));
+    if let Some(some) = sink.record_source(CPU_SOURCE, cpu) {
         record_psi_record(
             sink,
             [
@@ -144,7 +160,7 @@ fn collect_psi(sink: &mut MetricSink) {
                 "agemon_psi_cpu_some_avg300",
                 "agemon_psi_cpu_some_seconds_total",
             ],
-            &psi.some,
+            &some,
         );
     }
 
@@ -659,6 +675,31 @@ mod tests {
                 ("other", 1),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_cpu_pressure_without_full_line() {
+        let some = parse_cpu_pressure("some avg10=3.42 avg60=2.02 avg300=0.67 total=45602574582\n")
+            .unwrap();
+        assert!((some.avg10 - 3.42).abs() < f32::EPSILON);
+        assert!((some.avg60 - 2.02).abs() < f32::EPSILON);
+        assert!((some.avg300 - 0.67).abs() < f32::EPSILON);
+        assert_eq!(some.total, 45_602_574_582);
+    }
+
+    #[test]
+    fn test_parse_cpu_pressure_with_full_line() {
+        let some = parse_cpu_pressure(
+            "some avg10=1.00 avg60=0.50 avg300=0.10 total=1234\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        assert_eq!(some.total, 1234);
+    }
+
+    #[test]
+    fn test_parse_cpu_pressure_empty() {
+        assert!(parse_cpu_pressure("").is_err());
     }
 
     #[test]
