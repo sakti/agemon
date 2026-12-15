@@ -1,0 +1,30 @@
+name: agemon
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: none
+release: "1"
+description: Host metrics agent for Prometheus remote write
+homepage: https://github.com/sakti/agemon
+license: Apache-2.0
+depends:
+  - ca-certificates
+  - systemd
+contents:
+  - src: pkg/usr/bin/agemon
+    dst: /usr/bin/agemon
+    file_info:
+      mode: 0755
+  - src: pkg/usr/lib/systemd/system/agemon.service
+    dst: /usr/lib/systemd/system/agemon.service
+  - type: dir
+    dst: /etc/agemon
+  - src: pkg/etc/agemon/agemon.env
+    dst: /etc/agemon/agemon.env
+    type: config|noreplace
+    file_info:
+      mode: 0600
+scripts:
+  postinstall: rpm/postinstall
+  preremove: rpm/preremove
+  postremove: rpm/postremove

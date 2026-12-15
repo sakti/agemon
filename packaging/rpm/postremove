@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+    if [ "$1" -ge 1 ]; then
+        systemctl try-restart agemon.service || :
+    fi
+fi

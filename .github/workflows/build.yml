@@ -21,6 +21,7 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - run: nix flake check --print-build-logs
       - run: nix build .#deb --print-build-logs
+      - run: nix build .#rpm --print-build-logs
       - run: nix build .#docker --print-build-logs
 
   macos-check:

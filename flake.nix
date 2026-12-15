@@ -112,6 +112,59 @@
           doCheck = false;
         });
 
+    mkLinuxPackages = system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      binary = mkStaticBin system;
+      version = builtins.replaceStrings ["-"] ["~"] binary.version;
+      arch =
+        if system == "x86_64-linux"
+        then "amd64"
+        else "arm64";
+      rpmArch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+      stagePackage = ''
+        install -Dm755 ${binary}/bin/agemon pkg/usr/bin/agemon
+        readelf -l -d pkg/usr/bin/agemon > elf.txt
+        if grep -Eq 'INTERP|\(NEEDED\)' elf.txt; then exit 1; fi
+        install -Dm600 ${./packaging/linux/agemon.env.example} pkg/etc/agemon/agemon.env
+        install -Dm644 ${./packaging/linux/agemon.service} pkg/usr/lib/systemd/system/agemon.service
+        substituteInPlace pkg/usr/lib/systemd/system/agemon.service \
+          --replace-fail /usr/local/bin/agemon /usr/bin/agemon
+      '';
+    in {
+      docker = mkDockerImage system;
+      rpm =
+        pkgs.runCommand "agemon-${binary.version}-${rpmArch}-rpm" {
+          nativeBuildInputs = [pkgs.nfpm pkgs.binutils pkgs.rpm];
+          ARCH = arch;
+          VERSION = version;
+        } ''
+          ${stagePackage}
+          mkdir -p "$out"
+          ln -s ${./packaging/rpm} rpm
+          export SOURCE_DATE_EPOCH=1
+          nfpm package -f rpm/nfpm.yaml -p rpm -t "$out/"
+          rpm --dbpath "$PWD/db" -qp --qf '%{NAME} %{VERSION} %{ARCH}\n' "$out"/*.rpm | grep -Fx "agemon ${version} ${rpmArch}"
+          rpm --dbpath "$PWD/db" -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$out"/*.rpm | grep -Fx '/etc/agemon/agemon.env cn'
+        '';
+      deb =
+        pkgs.runCommand "agemon-${binary.version}-${arch}-deb" {
+          nativeBuildInputs = [pkgs.dpkg pkgs.binutils];
+        } ''
+          ${stagePackage}
+          mkdir -p pkg/DEBIAN "$out"
+          cp ${./packaging/debian/control} pkg/DEBIAN/control
+          chmod u+w pkg/DEBIAN/control
+          echo 'Version: ${version}' >> pkg/DEBIAN/control
+          echo 'Architecture: ${arch}' >> pkg/DEBIAN/control
+          echo /etc/agemon/agemon.env > pkg/DEBIAN/conffiles
+          install -m755 ${./packaging/debian/prerm} pkg/DEBIAN/prerm
+          install -m755 ${./packaging/debian/postinst} pkg/DEBIAN/postinst
+          install -m755 ${./packaging/debian/postrm} pkg/DEBIAN/postrm
+          export SOURCE_DATE_EPOCH=1
+          dpkg-deb --root-owner-group --build pkg "$out/agemon_${version}_${arch}.deb"
+        '';
+    };
+
     mkDockerImage = system: let
       pkgs = nixpkgs.legacyPackages.${system};
       staticBin = mkStaticBin system;
@@ -133,40 +186,7 @@
       {
         default = mkPackage system;
       }
-      // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
-        docker = mkDockerImage system;
-        deb = let
-          pkgs = nixpkgs.legacyPackages.${system};
-          binary = mkStaticBin system;
-          version = builtins.replaceStrings ["-"] ["~"] binary.version;
-          arch = {
-            x86_64-linux = "amd64";
-            aarch64-linux = "arm64";
-          }.${system};
-        in
-          pkgs.runCommand "agemon-${binary.version}-${arch}-deb" {
-            nativeBuildInputs = [pkgs.dpkg pkgs.binutils];
-          } ''
-            install -Dm755 ${binary}/bin/agemon pkg/usr/bin/agemon
-            readelf -l -d pkg/usr/bin/agemon > elf.txt
-            if grep -Eq 'INTERP|\(NEEDED\)' elf.txt; then exit 1; fi
-            install -Dm600 ${./packaging/linux/agemon.env.example} pkg/etc/agemon/agemon.env
-            install -Dm644 ${./packaging/linux/agemon.service} pkg/usr/lib/systemd/system/agemon.service
-            substituteInPlace pkg/usr/lib/systemd/system/agemon.service \
-              --replace-fail /usr/local/bin/agemon /usr/bin/agemon
-            mkdir -p pkg/DEBIAN "$out"
-            cp ${./packaging/debian/control} pkg/DEBIAN/control
-            chmod u+w pkg/DEBIAN/control
-            echo 'Version: ${version}' >> pkg/DEBIAN/control
-            echo 'Architecture: ${arch}' >> pkg/DEBIAN/control
-            echo /etc/agemon/agemon.env > pkg/DEBIAN/conffiles
-            install -m755 ${./packaging/debian/prerm} pkg/DEBIAN/prerm
-            install -m755 ${./packaging/debian/postinst} pkg/DEBIAN/postinst
-            install -m755 ${./packaging/debian/postrm} pkg/DEBIAN/postrm
-            export SOURCE_DATE_EPOCH=1
-            dpkg-deb --root-owner-group --build pkg "$out/agemon_${version}_${arch}.deb"
-          '';
-      });
+      // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) (mkLinuxPackages system));
 
     checks = forAllSystems mkChecks;
 

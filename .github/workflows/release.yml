@@ -43,7 +43,7 @@ jobs:
       - name: Build and test on native Linux
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools cmake
+          sudo apt-get install -y musl-tools cmake rpm2cpio cpio
           rustup update stable
           rustup target add --toolchain stable "$TARGET"
           export CC=musl-gcc
@@ -68,12 +68,22 @@ jobs:
           /usr/bin/agemon --version | grep -Fx "agemon ${RELEASE_TAG#v}"
           dpkg-query -W -f='${Conffiles}' agemon | grep -F /etc/agemon/agemon.env
           systemctl cat agemon | grep -Fx 'ExecStart=/usr/bin/agemon'
+      - name: Build and verify RPM package
+        run: |
+          nix build .#rpm --print-build-logs
+          cp result/*.rpm dist/
+          mkdir rpm-root
+          rpm2cpio dist/*.rpm | (cd rpm-root && cpio -id)
+          rpm-root/usr/bin/agemon --version | grep -Fx "agemon ${RELEASE_TAG#v}"
+          grep -Fx 'ExecStart=/usr/bin/agemon' rpm-root/usr/lib/systemd/system/agemon.service
+          cmp packaging/linux/agemon.env.example rpm-root/etc/agemon/agemon.env
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   publish:
@@ -91,5 +101,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum *.tar.gz *.deb > SHA256SUMS
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.deb SHA256SUMS
+          sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.deb *.rpm SHA256SUMS

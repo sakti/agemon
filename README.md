@@ -189,6 +189,38 @@ Set the endpoint and any credentials as described below before starting.
 Upgrades preserve local configuration and automatically restart the service if
 it is already running.
 
+### Fedora and RHEL
+
+Build from source with `nix build .#rpm` on x86-64 or ARM64 Linux. The package
+is in `result/*.rpm`.
+
+Or download the RPM matching `uname -m` (`x86_64` or `aarch64`) and `SHA256SUMS`
+from [GitHub Releases](https://github.com/sakti/agemon/releases). In a directory
+containing those two files, verify the checksum with
+`sha256sum --check --ignore-missing SHA256SUMS`.
+
+Use `dnf` to install the package and any missing dependencies.
+
+```sh
+sudo dnf install ./agemon-*.rpm
+```
+
+If `ca-certificates` and `systemd` are already installed, you can use `rpm`
+instead to install or upgrade Agemon.
+
+```sh
+sudo rpm -Uvh ./agemon-*.rpm
+```
+
+Set the endpoint and any credentials before starting the service.
+
+```sh
+sudoedit /etc/agemon/agemon.env
+sudo systemctl enable --now agemon
+```
+
+Upgrades preserve local configuration and restart the service if it is running.
+
 ### Linux release tarball
 
 From [GitHub Releases](https://github.com/sakti/agemon/releases), download
@@ -423,7 +455,7 @@ Pushes to `main` let release-plz open or update a release PR with the
 Cargo version and changelog. Enable **Allow GitHub Actions to create and
 approve pull requests** in the repository's Actions settings. Review and
 merge the release PR to create the matching `v<version>` tag. The workflow
-then builds both Linux tarballs and Debian packages and publishes them with checksums on
+then builds Linux tarballs, Debian packages, and RPMs and publishes them with checksums on
 GitHub Releases. If packaging fails after tagging, run **Linux release**
 manually from Actions with the existing tag.
 
