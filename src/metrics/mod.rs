@@ -111,7 +111,11 @@ impl<'a> MetricSink<'a> {
 }
 
 fn process_refresh_kind(top_processes: usize) -> ProcessRefreshKind {
-    let mut kind = ProcessRefreshKind::nothing().with_disk_usage();
+    let mut kind = ProcessRefreshKind::nothing();
+    #[cfg(not(target_os = "linux"))]
+    {
+        kind = kind.with_disk_usage();
+    }
     if top_processes > 0 {
         kind = kind
             .with_cpu()
@@ -127,6 +131,8 @@ fn process_refresh_kind(top_processes: usize) -> ProcessRefreshKind {
 pub struct MetricsCollector {
     sys: System,
     disks: Disks,
+    #[cfg(target_os = "linux")]
+    disk_io: disk::Counters,
     networks: Networks,
     components: Components,
     last_refresh: Instant,
@@ -148,6 +154,8 @@ impl MetricsCollector {
         let last_refresh = Instant::now();
         let sources = Self {
             sys,
+            #[cfg(target_os = "linux")]
+            disk_io: disk::initial_counters(),
             disks: Disks::new_with_refreshed_list()?,
             networks: Networks::new_with_refreshed_list()?,
             components: Components::new_with_refreshed_list()?,
@@ -183,9 +191,10 @@ impl MetricsCollector {
         cpu::collect(&self.sys, sink);
         memory::collect(&self.sys, sink);
         disk::collect(&self.disks, sink);
+        #[cfg(not(target_os = "linux"))]
         disk::collect_io(&self.sys, elapsed, sink);
         #[cfg(target_os = "linux")]
-        disk::collect_diskstats(sink);
+        disk::collect_diskstats(&mut self.disk_io, elapsed, sink);
         network::collect(&self.networks, sink);
         temperature::collect(&self.components, sink);
         system::collect(sink);

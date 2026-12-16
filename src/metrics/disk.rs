@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use sysinfo::{Disks, System};
+use sysinfo::Disks;
+#[cfg(not(target_os = "linux"))]
+use sysinfo::System;
 
 use super::MetricSink;
 
@@ -85,6 +87,7 @@ fn inode_counts(mount_point: &std::path::Path) -> Option<(u64, u64)> {
 ///
 /// sysinfo reports per-process `read_bytes`/`written_bytes` as the delta since the
 /// previous refresh, so the sum is divided by the measured time between refreshes.
+#[cfg(not(target_os = "linux"))]
 pub fn collect_io(sys: &System, elapsed: Duration, sink: &mut MetricSink) {
     let (read, written) = sys
         .processes()
@@ -98,6 +101,10 @@ pub fn collect_io(sys: &System, elapsed: Duration, sink: &mut MetricSink) {
             )
         });
 
+    record_rates(read, written, elapsed, sink);
+}
+
+fn record_rates(read: u64, written: u64, elapsed: Duration, sink: &mut MetricSink) {
     let secs = elapsed.as_secs_f64();
     let (read_rate, written_rate) = if secs > 0.0 {
         (read as f64 / secs, written as f64 / secs)
@@ -128,19 +135,60 @@ fn is_whole_disk(name: &str) -> bool {
         .exists()
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub type Counters = std::collections::HashMap<String, (u64, u64)>;
+
+#[cfg(target_os = "linux")]
+pub fn initial_counters() -> Counters {
+    procfs::diskstats()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|stat| is_whole_disk(&stat.name))
+        .map(|stat| (stat.name, (stat.sectors_read, stat.sectors_written)))
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+const SECTOR_SIZE: u64 = 512;
+
+#[cfg(any(target_os = "linux", test))]
+fn record_disk_rates(
+    previous: &Counters,
+    current: &Counters,
+    elapsed: Duration,
+    sink: &mut MetricSink,
+) {
+    let mut read = 0u64;
+    let mut written = 0u64;
+    for (name, &(r, w)) in current {
+        // A new device has no baseline. A reset must not cancel another disk's I/O.
+        if let Some(&(old_r, old_w)) = previous.get(name) {
+            read = read.saturating_add(r.saturating_sub(old_r));
+            written = written.saturating_add(w.saturating_sub(old_w));
+        }
+    }
+    record_rates(
+        read.saturating_mul(SECTOR_SIZE),
+        written.saturating_mul(SECTOR_SIZE),
+        elapsed,
+        sink,
+    );
+}
+
 /// Monotonic per-device counters from `/proc/diskstats`.
 ///
 /// The kernel always reports sectors in 512-byte units, regardless of the device's
 /// physical sector size, and times in milliseconds.
 #[cfg(target_os = "linux")]
-pub fn collect_diskstats(sink: &mut MetricSink) {
-    const SECTOR_SIZE: f64 = 512.0;
+pub fn collect_diskstats(previous: &mut Counters, elapsed: Duration, sink: &mut MetricSink) {
     const MILLIS_PER_SEC: f64 = 1e3;
 
     let Some(stats) = sink.record_source("/proc/diskstats", procfs::diskstats()) else {
+        previous.clear();
         return;
     };
 
+    let mut current = Counters::new();
     for stat in stats {
         if !is_whole_disk(&stat.name) {
             continue;
@@ -148,12 +196,12 @@ pub fn collect_diskstats(sink: &mut MetricSink) {
         let labels = [("device", stat.name.as_str())];
         sink.record_with(
             "agemon_disk_io_read_bytes_total",
-            stat.sectors_read as f64 * SECTOR_SIZE,
+            stat.sectors_read as f64 * SECTOR_SIZE as f64,
             &labels,
         );
         sink.record_with(
             "agemon_disk_io_written_bytes_total",
-            stat.sectors_written as f64 * SECTOR_SIZE,
+            stat.sectors_written as f64 * SECTOR_SIZE as f64,
             &labels,
         );
         sink.record_with(
@@ -186,12 +234,16 @@ pub fn collect_diskstats(sink: &mut MetricSink) {
             stat.weighted_time_in_progress as f64 / MILLIS_PER_SEC,
             &labels,
         );
+        current.insert(stat.name, (stat.sectors_read, stat.sectors_written));
     }
+    record_disk_rates(previous, &current, elapsed, sink);
+    *previous = current;
 }
 
 #[cfg(test)]
 mod tests {
-    use sysinfo::{Disks, ProcessRefreshKind, System};
+    #[cfg(not(target_os = "linux"))]
+    use sysinfo::ProcessRefreshKind;
 
     use super::*;
     use crate::metrics::{find_metric, get_label_value};
@@ -252,6 +304,32 @@ mod tests {
     }
 
     #[test]
+    fn disk_rates_use_only_matching_device_deltas() {
+        let before = Counters::from([
+            ("sda".into(), (10, 20)),
+            ("sdb".into(), (100, 100)),
+            ("gone".into(), (500, 500)),
+        ]);
+        let after = Counters::from([
+            ("sda".into(), (14, 28)),
+            ("sdb".into(), (1, 2)),
+            ("new".into(), (900, 900)),
+        ]);
+        let mut sink = MetricSink::new(1000, "testhost");
+        record_disk_rates(&before, &after, Duration::from_secs(2), &mut sink);
+        let series = sink.into_series();
+        assert_eq!(
+            find_metric(&series, "agemon_disk_io_read_bytes_per_sec")[0].samples[0].value,
+            1024.0
+        );
+        assert_eq!(
+            find_metric(&series, "agemon_disk_io_written_bytes_per_sec")[0].samples[0].value,
+            2048.0
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
     fn test_disk_io_rate_metrics() {
         let mut sys = System::new().unwrap();
         sys.refresh_processes_specifics(
@@ -274,9 +352,8 @@ mod tests {
 
     #[test]
     fn test_disk_io_rate_zero_elapsed_is_zero() {
-        let sys = System::new().unwrap();
         let mut sink = MetricSink::new(1000, "testhost");
-        collect_io(&sys, Duration::ZERO, &mut sink);
+        record_rates(100, 200, Duration::ZERO, &mut sink);
         for ts in sink.into_series() {
             assert_eq!(ts.samples[0].value, 0.0);
         }
@@ -286,7 +363,7 @@ mod tests {
     #[test]
     fn test_diskstats_metrics_have_device_label() {
         let mut sink = MetricSink::new(1000, "testhost");
-        collect_diskstats(&mut sink);
+        collect_diskstats(&mut Counters::new(), Duration::from_secs(1), &mut sink);
         let timeseries = sink.into_series();
 
         let read = find_metric(&timeseries, "agemon_disk_io_read_bytes_total");

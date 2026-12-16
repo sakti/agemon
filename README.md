@@ -60,12 +60,12 @@ On Linux, `tmpfs` mounts such as `/tmp` and `/dev/shm` are included. Network fil
 | `agemon_disk_io_write_time_seconds_total` | counter | `device` | Time spent on write operations |
 | `agemon_disk_io_time_seconds_total` | counter | `device` | Time during which the device had I/O in progress (the rate is the device utilisation) |
 | `agemon_disk_io_time_weighted_seconds_total` | counter | `device` | Weighted I/O time (the rate is the average queue length) |
-| `agemon_disk_io_read_bytes_per_sec` | gauge | - | Bytes read per second by all processes, averaged over the last collection interval |
-| `agemon_disk_io_written_bytes_per_sec` | gauge | - | Bytes written per second by all processes, averaged over the last collection interval |
+| `agemon_disk_io_read_bytes_per_sec` | gauge | - | Bytes read per second, averaged over the last collection interval |
+| `agemon_disk_io_written_bytes_per_sec` | gauge | - | Bytes written per second, averaged over the last collection interval |
 
 The metrics with a `device` label come from `/proc/diskstats` (Linux only). Only whole devices are reported: partitions and `loop`, `ram` and `zram` devices are skipped.
 
-Note: On Linux, `agemon_disk_io_*_bytes_per_sec` reads `/proc/<pid>/io`, which the kernel restricts to the owning user. When running unprivileged (for example under `DynamicUser=yes`), prefer `rate(agemon_disk_io_read_bytes_total[...])` and `rate(agemon_disk_io_written_bytes_total[...])` instead.
+On Linux, both disk I/O rates sum the changes in the corresponding per-device byte counters over the collection interval. Newly detected devices contribute zero until the next sample. Stacked devices can count the same I/O at multiple layers. On other platforms, rates sum I/O from visible processes.
 
 ### Network
 
