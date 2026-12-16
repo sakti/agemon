@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/sakti/agemon/compare/v0.1.4...v0.1.5) - 2026-12-16
+
+### Fixed
+
+- harden CLI validation, Linux metrics accuracy, and push pipeline
+- use Grafana rate intervals for network and CPU steal queries
+- derive Linux disk I/O rates from device counters
+
 ## [0.1.4](https://github.com/sakti/agemon/compare/v0.1.3...v0.1.4) - 2026-12-15
 
 ### Fixed
