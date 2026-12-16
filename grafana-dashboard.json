@@ -856,7 +856,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "100 * sum by (hostname) (rate(agemon_cpu_seconds_total{hostname=~\"$hostname\", mode=\"steal\"}[5m])) / sum by (hostname) (rate(agemon_cpu_seconds_total{hostname=~\"$hostname\"}[5m]))",
+          "expr": "100 * sum by (hostname) (rate(agemon_cpu_seconds_total{hostname=~\"$hostname\", mode=\"steal\"}[$__rate_interval])) / sum by (hostname) (rate(agemon_cpu_seconds_total{hostname=~\"$hostname\"}[$__rate_interval]))",
           "legendFormat": "{{hostname}}",
           "range": true,
           "refId": "A"
@@ -1895,7 +1895,7 @@
       "pluginVersion": "12.4.1",
       "targets": [
         {
-          "expr": "rate(agemon_network_received_bytes_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_received_bytes_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "{{interface}}",
           "refId": "A"
         }
@@ -1984,7 +1984,7 @@
       "pluginVersion": "12.4.1",
       "targets": [
         {
-          "expr": "rate(agemon_network_transmitted_bytes_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_transmitted_bytes_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "{{interface}}",
           "refId": "A"
         }
@@ -2073,12 +2073,12 @@
       "pluginVersion": "12.4.1",
       "targets": [
         {
-          "expr": "rate(agemon_network_received_packets_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_received_packets_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "RX {{interface}}",
           "refId": "A"
         },
         {
-          "expr": "rate(agemon_network_transmitted_packets_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_transmitted_packets_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "TX {{interface}}",
           "refId": "B"
         }
@@ -2171,12 +2171,12 @@
       "pluginVersion": "12.4.1",
       "targets": [
         {
-          "expr": "rate(agemon_network_received_errors_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_received_errors_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "RX Errors {{interface}}",
           "refId": "A"
         },
         {
-          "expr": "rate(agemon_network_transmitted_errors_total{hostname=~\"$hostname\"}[1m])",
+          "expr": "rate(agemon_network_transmitted_errors_total{hostname=~\"$hostname\"}[$__rate_interval])",
           "legendFormat": "TX Errors {{interface}}",
           "refId": "B"
         }

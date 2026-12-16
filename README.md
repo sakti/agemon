@@ -449,6 +449,12 @@ Import `grafana-dashboard.json` into Grafana for a pre-built dashboard with:
 
 The dashboard includes variables for datasource and hostname filtering.
 
+The network and CPU steal panels use Grafana’s `$__rate_interval`. Set the
+Prometheus data source’s **Scrape interval** to match Agemon’s collection
+interval (default `15s`). If the data source is shared, you can instead set
+**Min step** on those queries to the Agemon interval, for example `60s`
+when running with `--interval 60`.
+
 ## Releasing
 
 Pushes to `main` let release-plz open or update a release PR with the
