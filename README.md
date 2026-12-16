@@ -39,7 +39,7 @@ A lightweight agent that collects system metrics and pushes them to Prometheus v
 |--------|------|--------|-------------|
 | `agemon_disk_total_bytes` | gauge | `mount_point`, `device`, `fs_type` | Total disk space in bytes |
 | `agemon_disk_available_bytes` | gauge | `mount_point`, `device`, `fs_type` | Available disk space in bytes |
-| `agemon_disk_used_bytes` | gauge | `mount_point`, `device`, `fs_type` | Used disk space in bytes |
+| `agemon_disk_used_bytes` | gauge | `mount_point`, `device`, `fs_type` | Total minus available bytes, including blocks reserved for privileged users |
 | `agemon_disk_usage_ratio` | gauge | `mount_point`, `device`, `fs_type` | Disk usage ratio (0.0-1.0) |
 | `agemon_disk_is_removable` | gauge | `mount_point`, `device`, `fs_type` | Whether disk is removable (1=yes, 0=no) |
 | `agemon_disk_is_read_only` | gauge | `mount_point`, `device`, `fs_type` | Whether the filesystem is mounted read-only (1=yes, 0=no) |
@@ -65,7 +65,7 @@ On Linux, `tmpfs` mounts such as `/tmp` and `/dev/shm` are included. Network fil
 
 The metrics with a `device` label come from `/proc/diskstats` (Linux only). Only whole devices are reported: partitions and `loop`, `ram` and `zram` devices are skipped.
 
-On Linux, both disk I/O rates sum the changes in the corresponding per-device byte counters over the collection interval. Newly detected devices contribute zero until the next sample. Stacked devices can count the same I/O at multiple layers. On other platforms, rates sum I/O from visible processes.
+On Linux, both disk I/O rates sum the changes in the corresponding per-device byte counters over the collection interval. Newly detected devices contribute zero until the next sample. Rates include only devices with an empty `/sys/block/<device>/slaves` directory. Stacked devices such as LVM volumes and software RAID arrays still expose counters, but only their underlying disks contribute to host rates. Devices with unreadable dependency information are excluded from rates. On other platforms, rates sum I/O from visible processes and can miss processes that exit between samples.
 
 ### Network
 
@@ -123,7 +123,7 @@ Emitted only when `--top-processes` is greater than `0`. Processes are grouped b
 |--------|------|--------|-------------|
 | `agemon_process_count` | gauge | - | Number of processes (threads are not counted) |
 | `agemon_process_cpu_usage_percent` | gauge | `process` | CPU usage of the top N process names (100 = one full core). The remaining processes are summed in `process="other"` |
-| `agemon_process_memory_bytes` | gauge | `process` | Resident memory of the top N process names. The remaining processes are summed in `process="other"` |
+| `agemon_process_memory_bytes` | gauge | `process` | Summed RSS for each of the top N process names. Shared pages can count once per process. The remaining processes are summed in `process="other"` |
 
 ### Linux only (`/proc`)
 
@@ -147,7 +147,7 @@ A metric is skipped when its source is not available (for example, PSI on old ke
 | `agemon_psi_io_{some,full}_avg10`, `_avg60`, `_avg300` | gauge | - | I/O pressure stall averages (percent) |
 | `agemon_psi_io_{some,full}_seconds_total` | counter | - | Total I/O stall time in seconds |
 | `agemon_vmstat_pgfault_total`, `agemon_vmstat_pgmajfault_total` | counter | - | Page faults and major page faults |
-| `agemon_vmstat_pgpgin_total`, `agemon_vmstat_pgpgout_total` | counter | - | Pages paged in and out |
+| `agemon_vmstat_pgpgin_total`, `agemon_vmstat_pgpgout_total` | counter | - | Data paged in and out (KiB) |
 | `agemon_vmstat_pswpin_total`, `agemon_vmstat_pswpout_total` | counter | - | Pages swapped in and out |
 | `agemon_vmstat_oom_kill_total` | counter | - | OOM kills |
 | `agemon_tcp_retrans_segs_total` | counter | - | TCP segments retransmitted |
@@ -247,7 +247,7 @@ Set `AGEMON_REMOTE_WRITE_URL` to the receiver's full write URL. For
 self-hosted Prometheus, enable `--web.enable-remote-write-receiver` on
 the server and use the path `/api/v1/write`.
 
-For Basic authentication, use HTTPS, set `AGEMON_REMOTE_WRITE_USERNAME`
+AgeMon rejects partial Basic authentication settings at startup. For Basic authentication, use HTTPS, set `AGEMON_REMOTE_WRITE_USERNAME`
 in the env file, and store the raw password in a root-owned mode-0600
 file at `/etc/agemon/password`. On systemd 247 or newer, add this drop-in
 with `sudo systemctl edit agemon`:

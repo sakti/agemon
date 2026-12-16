@@ -11,7 +11,7 @@ use std::{
 use clap::Parser;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use sysinfo::System;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use metrics::{MetricSink, MetricsCollector, current_timestamp_millis};
@@ -41,7 +41,7 @@ mod shutdown {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
-            action.sa_flags = 0;
+            action.sa_flags = libc::SA_RESTART;
             for (name, sig) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
                 if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
                     warn!(
@@ -66,7 +66,7 @@ mod shutdown {
     }
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     version,
     about = "Agent monitoring - push system metrics to Prometheus remote write"
@@ -87,7 +87,12 @@ struct Args {
     remote_write_url: String,
 
     /// Username for Basic authentication (optional)
-    #[arg(short, long, env = "AGEMON_REMOTE_WRITE_USERNAME")]
+    #[arg(
+        short,
+        long,
+        env = "AGEMON_REMOTE_WRITE_USERNAME",
+        requires = "password_source"
+    )]
     username: Option<String>,
 
     /// Password for Basic authentication (optional)
@@ -95,12 +100,19 @@ struct Args {
         short,
         long,
         env = "AGEMON_REMOTE_WRITE_PASSWORD",
-        conflicts_with = "password_file"
+        hide_env_values = true,
+        group = "password_source",
+        requires = "username"
     )]
     password: Option<String>,
 
     /// File containing the password for Basic authentication (raw value, trailing newline ignored)
-    #[arg(long, env = "AGEMON_REMOTE_WRITE_PASSWORD_FILE")]
+    #[arg(
+        long,
+        env = "AGEMON_REMOTE_WRITE_PASSWORD_FILE",
+        group = "password_source",
+        requires = "username"
+    )]
     password_file: Option<PathBuf>,
 
     /// Number of top processes to report by CPU and memory (0 to disable)
@@ -165,20 +177,13 @@ fn main() -> Result<()> {
 
     let password = match &args.password_file {
         Some(path) => Some(read_password_file(path)?),
-        None => args.password.clone(),
+        None => args.password,
     };
-    let auth = match (args.username.as_deref(), password.as_deref()) {
-        (Some(username), Some(password)) => Some(BasicAuth { username, password }),
-        (Some(_), None) => {
-            warn!("username set without a password; pushing without authentication");
-            None
-        }
-        (None, Some(_)) => {
-            warn!("password set without a username; pushing without authentication");
-            None
-        }
-        (None, None) => None,
-    };
+    let auth = args
+        .username
+        .as_deref()
+        .zip(password.as_deref())
+        .map(|(username, password)| BasicAuth { username, password });
 
     let interval = Duration::from_secs(args.interval);
     let push_timeout = Duration::from_secs(args.push_timeout);
@@ -250,8 +255,25 @@ mod tests {
     }
 
     #[test]
+    fn basic_auth_requires_both_fields() {
+        assert!(Args::try_parse_from(["agemon", "-u", "user"]).is_err());
+        for flag in ["-p", "--password-file"] {
+            assert!(Args::try_parse_from(["agemon", flag, "x"]).is_err());
+            assert!(Args::try_parse_from(["agemon", "-u", "user", flag, "x"]).is_ok());
+        }
+    }
+
+    #[test]
     fn test_password_and_password_file_conflict() {
-        let res = Args::try_parse_from(["agemon", "-p", "x", "--password-file", "/tmp/x"]);
+        let res = Args::try_parse_from([
+            "agemon",
+            "-u",
+            "user",
+            "-p",
+            "x",
+            "--password-file",
+            "/tmp/x",
+        ]);
         assert!(res.is_err());
     }
 

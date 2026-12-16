@@ -122,30 +122,85 @@ fn record_rates(read: u64, written: u64, elapsed: Duration, sink: &mut MetricSin
 /// sum across `device` would double-count. `loop`, `ram` and `zram` devices are not
 /// physical storage. A whole device has a directory in `/sys/block` (where a `/` in
 /// the name is written as `!`); a partition does not.
-#[cfg(target_os = "linux")]
-fn is_whole_disk(name: &str) -> bool {
+#[cfg(any(target_os = "linux", test))]
+fn is_whole_disk(sys_block: &std::path::Path, name: &str) -> bool {
     if ["loop", "ram", "zram"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
     {
         return false;
     }
-    std::path::Path::new("/sys/block")
-        .join(name.replace('/', "!"))
-        .exists()
+    block_path(sys_block, name).exists()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn block_path(sys_block: &std::path::Path, name: &str) -> std::path::PathBuf {
+    sys_block.join(name.replace('/', "!"))
+}
+
+// Only count the bottom layer of a storage stack. Keep exporting counters
+// for all layers, even when sysfs cannot tell us which ones are stacked.
+#[cfg(any(target_os = "linux", test))]
+fn is_leaf_disk(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path.join("slaves")).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 #[cfg(any(target_os = "linux", test))]
 pub type Counters = std::collections::HashMap<String, (u64, u64)>;
 
+#[cfg(any(target_os = "linux", test))]
+struct DiskSample {
+    name: String,
+    reads: u64,
+    sectors_read: u64,
+    time_reading: u64,
+    writes: u64,
+    sectors_written: u64,
+    time_writing: u64,
+    time_in_progress: u64,
+    weighted_time_in_progress: u64,
+}
+
 #[cfg(target_os = "linux")]
-pub fn initial_counters() -> Counters {
-    procfs::diskstats()
-        .unwrap_or_default()
+impl From<procfs::DiskStat> for DiskSample {
+    fn from(stat: procfs::DiskStat) -> Self {
+        Self {
+            name: stat.name,
+            reads: stat.reads,
+            sectors_read: stat.sectors_read,
+            time_reading: stat.time_reading,
+            writes: stat.writes,
+            sectors_written: stat.sectors_written,
+            time_writing: stat.time_writing,
+            time_in_progress: stat.time_in_progress,
+            weighted_time_in_progress: stat.weighted_time_in_progress,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn initial_counters_from(
+    sys_block: &std::path::Path,
+    stats: impl IntoIterator<Item = DiskSample>,
+) -> Counters {
+    stats
         .into_iter()
-        .filter(|stat| is_whole_disk(&stat.name))
+        .filter(|stat| {
+            is_whole_disk(sys_block, &stat.name) && is_leaf_disk(&block_path(sys_block, &stat.name))
+        })
         .map(|stat| (stat.name, (stat.sectors_read, stat.sectors_written)))
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn initial_counters() -> Counters {
+    initial_counters_from(
+        std::path::Path::new("/sys/block"),
+        procfs::diskstats()
+            .unwrap_or_default()
+            .into_iter()
+            .map(DiskSample::from),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -175,22 +230,19 @@ fn record_disk_rates(
     );
 }
 
-/// Monotonic per-device counters from `/proc/diskstats`.
-///
-/// The kernel always reports sectors in 512-byte units, regardless of the device's
-/// physical sector size, and times in milliseconds.
-#[cfg(target_os = "linux")]
-pub fn collect_diskstats(previous: &mut Counters, elapsed: Duration, sink: &mut MetricSink) {
+#[cfg(any(target_os = "linux", test))]
+fn collect_diskstats_from(
+    sys_block: &std::path::Path,
+    stats: impl IntoIterator<Item = DiskSample>,
+    previous: &mut Counters,
+    elapsed: Duration,
+    sink: &mut MetricSink,
+) {
     const MILLIS_PER_SEC: f64 = 1e3;
-
-    let Some(stats) = sink.record_source("/proc/diskstats", procfs::diskstats()) else {
-        previous.clear();
-        return;
-    };
 
     let mut current = Counters::new();
     for stat in stats {
-        if !is_whole_disk(&stat.name) {
+        if !is_whole_disk(sys_block, &stat.name) {
             continue;
         }
         let labels = [("device", stat.name.as_str())];
@@ -234,10 +286,32 @@ pub fn collect_diskstats(previous: &mut Counters, elapsed: Duration, sink: &mut 
             stat.weighted_time_in_progress as f64 / MILLIS_PER_SEC,
             &labels,
         );
-        current.insert(stat.name, (stat.sectors_read, stat.sectors_written));
+        if is_leaf_disk(&block_path(sys_block, &stat.name)) {
+            current.insert(stat.name, (stat.sectors_read, stat.sectors_written));
+        }
     }
     record_disk_rates(previous, &current, elapsed, sink);
     *previous = current;
+}
+
+/// Monotonic per-device counters from `/proc/diskstats`.
+///
+/// The kernel always reports sectors in 512-byte units, regardless of the device's
+/// physical sector size, and times in milliseconds.
+#[cfg(target_os = "linux")]
+pub fn collect_diskstats(previous: &mut Counters, elapsed: Duration, sink: &mut MetricSink) {
+    let Some(stats) = sink.record_source("/proc/diskstats", procfs::diskstats()) else {
+        previous.clear();
+        return;
+    };
+
+    collect_diskstats_from(
+        std::path::Path::new("/sys/block"),
+        stats.into_iter().map(DiskSample::from),
+        previous,
+        elapsed,
+        sink,
+    );
 }
 
 #[cfg(test)]
@@ -301,6 +375,98 @@ mod tests {
     #[test]
     fn test_inode_counts_missing_path_is_none() {
         assert!(inode_counts(std::path::Path::new("/nonexistent/agemon-mount")).is_none());
+    }
+
+    #[test]
+    fn only_leaf_devices_contribute_to_rates() {
+        fn sample(name: &str, sectors_read: u64, sectors_written: u64) -> DiskSample {
+            DiskSample {
+                name: name.into(),
+                reads: 1,
+                sectors_read,
+                time_reading: 10,
+                writes: 2,
+                sectors_written,
+                time_writing: 20,
+                time_in_progress: 30,
+                weighted_time_in_progress: 40,
+            }
+        }
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let sys_block =
+            TempDir(std::env::temp_dir().join(format!("agemon-stack-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&sys_block.0);
+        std::fs::create_dir_all(sys_block.0.join("sda/slaves")).unwrap();
+        std::fs::create_dir_all(sys_block.0.join("dm-0/slaves/sda1")).unwrap();
+        std::fs::create_dir_all(sys_block.0.join("md0/slaves/sda")).unwrap();
+        std::fs::create_dir_all(sys_block.0.join("loop0/slaves")).unwrap();
+        // Whole disk with missing `slaves` directory (unreadable dependency info).
+        std::fs::create_dir_all(sys_block.0.join("nvme0n1")).unwrap();
+
+        assert!(is_leaf_disk(&sys_block.0.join("sda")));
+        assert!(!is_leaf_disk(&sys_block.0.join("dm-0")));
+        assert!(!is_leaf_disk(&sys_block.0.join("nvme0n1")));
+        assert!(!is_leaf_disk(&sys_block.0.join("missing")));
+
+        let initial = vec![
+            sample("sda", 100, 200),
+            sample("sda1", 100, 200),
+            sample("dm-0", 100, 200),
+            sample("md0", 100, 200),
+            sample("loop0", 50, 50),
+            sample("nvme0n1", 300, 400),
+        ];
+        let mut previous = initial_counters_from(&sys_block.0, initial);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous.get("sda"), Some(&(100, 200)));
+
+        // Every layer advances, but only the leaf disk (`sda`: +4 read, +8 write sectors)
+        // should contribute to host aggregate rates.
+        let next = vec![
+            sample("sda", 104, 208),
+            sample("sda1", 104, 208),
+            sample("dm-0", 104, 208),
+            sample("md0", 104, 208),
+            sample("loop0", 90, 90),
+            sample("nvme0n1", 320, 440),
+        ];
+        let mut sink = MetricSink::new(1000, "testhost");
+        collect_diskstats_from(
+            &sys_block.0,
+            next,
+            &mut previous,
+            Duration::from_secs(2),
+            &mut sink,
+        );
+        let series = sink.into_series();
+
+        // All whole non-virtual disks expose per-device counters; partitions and loop devices do not.
+        let mut exported_devices: Vec<&str> =
+            find_metric(&series, "agemon_disk_io_read_bytes_total")
+                .into_iter()
+                .filter_map(|ts| get_label_value(ts, "device"))
+                .collect();
+        exported_devices.sort_unstable();
+        assert_eq!(exported_devices, vec!["dm-0", "md0", "nvme0n1", "sda"]);
+
+        // Host rates reflect only `sda`: 4 * 512 / 2s = 1024 B/s read, 8 * 512 / 2s = 2048 B/s write.
+        assert_eq!(
+            find_metric(&series, "agemon_disk_io_read_bytes_per_sec")[0].samples[0].value,
+            1024.0
+        );
+        assert_eq!(
+            find_metric(&series, "agemon_disk_io_written_bytes_per_sec")[0].samples[0].value,
+            2048.0
+        );
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous.get("sda"), Some(&(104, 208)));
     }
 
     #[test]
@@ -371,7 +537,10 @@ mod tests {
         assert_eq!(read.len(), written.len());
         for ts in read.iter().chain(written.iter()) {
             let device = get_label_value(ts, "device").expect("device label");
-            assert!(is_whole_disk(device), "{device} is not a whole disk");
+            assert!(
+                is_whole_disk(std::path::Path::new("/sys/block"), device),
+                "{device} is not a whole disk"
+            );
         }
 
         for name in [
@@ -389,8 +558,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_virtual_devices_are_not_whole_disks() {
+        let sys_block = std::path::Path::new("/sys/block");
         for name in ["loop0", "ram0", "zram0", "agemon-no-such-device"] {
-            assert!(!is_whole_disk(name), "{name}");
+            assert!(!is_whole_disk(sys_block, name), "{name}");
         }
     }
 }

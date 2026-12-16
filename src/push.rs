@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    hash::{BuildHasher, RandomState},
     io::Read,
     sync::mpsc,
     thread,
@@ -275,10 +276,9 @@ impl PushQueue {
     }
 }
 
-/// Adds up to 25% positive jitter to `base` using wall-clock nanoseconds to
-/// spread out synchronized retries across hosts.
+/// Use a randomized hash seed to decorrelate hosts with synchronized clocks.
 fn apply_jitter(base: Duration) -> Duration {
-    add_jitter(base, unix_timestamp().subsec_nanos())
+    add_jitter(base, RandomState::new().hash_one(unix_timestamp()) as u32)
 }
 
 fn add_jitter(base: Duration, entropy: u32) -> Duration {
@@ -306,6 +306,9 @@ impl PushClient {
         timeout: Duration,
     ) -> Result<Self> {
         let url = url.parse::<Url>().into_diagnostic()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(miette!("Remote write URL must use http or https"));
+        }
 
         let client = Client::builder()
             .timeout(timeout)
@@ -439,7 +442,7 @@ fn send_block_interruptible(
     let (tx, rx) = mpsc::sync_channel(1);
 
     let handle = thread::spawn(move || {
-        let outcome = send_block(&client, &url, auth_header.as_ref(), &block, request_timeout);
+        let outcome = send_block(&client, &url, auth_header.as_ref(), block, request_timeout);
         let _ = tx.send(outcome);
     });
 
@@ -477,7 +480,7 @@ fn send_block(
     client: &Client,
     url: &Url,
     auth_header: Option<&HeaderValue>,
-    block: &[u8],
+    block: Vec<u8>,
     request_timeout: Duration,
 ) -> SendOutcome {
     let mut req = client
@@ -487,7 +490,7 @@ fn send_block(
         .header(header::CONTENT_ENCODING, "snappy")
         .header(HEADER_NAME_REMOTE_WRITE_VERSION, REMOTE_WRITE_VERSION_01)
         .header(header::USER_AGENT, USER_AGENT)
-        .body(block.to_vec());
+        .body(block);
 
     if let Some(auth) = auth_header {
         req = req.header(header::AUTHORIZATION, auth.clone());
@@ -515,7 +518,12 @@ fn send_block(
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after);
     let body = read_body_snippet(response);
-    let reason = format!("status {status}; response body: {body:?}");
+    let hint = match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => " (check credentials and permissions)",
+        StatusCode::NOT_FOUND => " (check the remote write URL)",
+        _ => "",
+    };
+    let reason = format!("status {status}{hint}; response body: {body:?}");
 
     if is_rejection(status) {
         SendOutcome::Rejected(reason)
@@ -629,7 +637,9 @@ mod tests {
 
     #[test]
     fn test_new_rejects_invalid_url() {
-        assert!(PushClient::new("not a url", None, 0, TIMEOUT).is_err());
+        for url in ["not a url", "ftp://example.org/write", "file:///tmp/write"] {
+            assert!(PushClient::new(url, None, 0, TIMEOUT).is_err());
+        }
     }
 
     #[test]

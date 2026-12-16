@@ -116,14 +116,12 @@ fn collect_kernel_stats(sink: &mut MetricSink) {
             "agemon_processes_forked_total",
             kernel_stats.processes as f64,
         );
-        sink.record(
-            "agemon_procs_running",
-            kernel_stats.procs_running.unwrap_or(0) as f64,
-        );
-        sink.record(
-            "agemon_procs_blocked",
-            kernel_stats.procs_blocked.unwrap_or(0) as f64,
-        );
+        if let Some(running) = kernel_stats.procs_running {
+            sink.record("agemon_procs_running", running as f64);
+        }
+        if let Some(blocked) = kernel_stats.procs_blocked {
+            sink.record("agemon_procs_blocked", blocked as f64);
+        }
     }
 }
 
@@ -430,11 +428,13 @@ fn collect_net_dev(sink: &mut MetricSink) {
             );
         }
         // `carrier` and `speed` cannot be read when the interface is administratively
-        // down, and virtual interfaces report no speed or -1.
+        // down, and virtual interfaces report no speed or -1 (sometimes represented as u32::MAX).
         if let Some(carrier) = read_sysfs_number(&sysfs.join("carrier")) {
             sink.record_with("agemon_network_carrier", carrier, &labels);
         }
-        if let Some(speed) = read_sysfs_number(&sysfs.join("speed")).filter(|s| *s > 0.0) {
+        if let Some(speed) =
+            read_sysfs_number(&sysfs.join("speed")).filter(|s| *s > 0.0 && *s < f64::from(u32::MAX))
+        {
             sink.record_with(
                 "agemon_network_speed_bytes",
                 speed * BYTES_PER_SEC_PER_MBIT,

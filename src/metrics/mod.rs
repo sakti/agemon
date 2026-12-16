@@ -93,24 +93,30 @@ impl<'a> MetricSink<'a> {
     /// whole batch so a single `WriteRequest` never triggers duplicate-series rejections.
     pub fn into_series(self) -> Vec<TimeSeries> {
         let mut seen = HashSet::with_capacity(self.series.len());
-        let mut deduped = Vec::with_capacity(self.series.len());
-        for ts in self.series {
-            let key: Vec<(String, String)> = ts
-                .labels
-                .iter()
-                .map(|l| (l.name.clone(), l.value.clone()))
-                .collect();
-            if seen.insert(key) {
-                deduped.push(ts);
-            } else {
+        // Borrow label slices for equality checks before moving the series.
+        let mut keep = Vec::with_capacity(self.series.len());
+        for ts in &self.series {
+            let unique = seen.insert(ts.labels.as_slice());
+            if !unique {
                 tracing::debug!("dropping duplicate time series: {:?}", ts.labels);
             }
+            keep.push(unique);
         }
-        deduped
+        drop(seen);
+        self.series
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(ts, unique)| unique.then_some(ts))
+            .collect()
     }
 }
 
-fn process_refresh_kind(top_processes: usize) -> ProcessRefreshKind {
+fn refresh_processes(sys: &mut System, top_processes: usize) {
+    // Other platforms still need per-process disk I/O even with top-N disabled.
+    #[cfg(target_os = "linux")]
+    if top_processes == 0 {
+        return;
+    }
     let mut kind = ProcessRefreshKind::nothing();
     #[cfg(not(target_os = "linux"))]
     {
@@ -124,7 +130,7 @@ fn process_refresh_kind(top_processes: usize) -> ProcessRefreshKind {
             // generic thread name (see `process::label_name`).
             .with_exe(UpdateKind::OnlyIfNotSet);
     }
-    kind
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
 }
 
 /// Collects host metrics, retaining the source handles and refresh timing across samples.
@@ -146,11 +152,7 @@ impl MetricsCollector {
         let mut sys = System::new()?;
         sys.refresh_memory_specifics(MemoryRefreshKind::everything());
         sys.refresh_cpu_usage();
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            process_refresh_kind(top_processes),
-        );
+        refresh_processes(&mut sys, top_processes);
         let last_refresh = Instant::now();
         let sources = Self {
             sys,
@@ -170,11 +172,7 @@ impl MetricsCollector {
         self.sys
             .refresh_memory_specifics(MemoryRefreshKind::everything());
         self.sys.refresh_cpu_usage();
-        self.sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            process_refresh_kind(top_processes),
-        );
+        refresh_processes(&mut self.sys, top_processes);
         self.disks.refresh(true);
         self.networks.refresh(true);
         self.components.refresh(true);
@@ -349,6 +347,8 @@ mod tests {
         let timeseries = collector.collect("testhost", 0);
         let process_metrics = find_metric(&timeseries, "agemon_process_cpu_usage_percent");
         assert!(process_metrics.is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(collector.sys.processes().is_empty());
     }
 
     #[test]
