@@ -1,0 +1,7 @@
+{
+  "version": "0.1.5",
+  "hashes": {
+    "aarch64": "c95eaf30028e3acd71d907ff072fc2446c0c43ae601fa5e9f2c1fdb2aad9d246",
+    "x86_64": "089944a5654c6d8f302ff5284b6f522450260e8e2d972e83645e70a9e5859c8a"
+  }
+}

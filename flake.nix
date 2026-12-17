@@ -112,6 +112,25 @@
           doCheck = false;
         });
 
+    mkReleaseBin = system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      release = builtins.fromJSON (builtins.readFile ./packaging/linux/release.json);
+      arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+    in
+      pkgs.stdenvNoCC.mkDerivation {
+        pname = "agemon";
+        inherit (release) version;
+        src = pkgs.fetchurl {
+          url = "https://github.com/sakti/agemon/releases/download/v${release.version}/agemon-v${release.version}-${arch}-unknown-linux-musl.tar.gz";
+          sha256 = release.hashes.${arch};
+        };
+        dontFixup = true;
+        installPhase = ''
+          install -Dm755 agemon "$out/bin/agemon"
+        '';
+        meta.mainProgram = "agemon";
+      };
+
     mkLinuxPackages = system: let
       pkgs = nixpkgs.legacyPackages.${system};
       binary = mkStaticBin system;
@@ -131,6 +150,7 @@
           --replace-fail /usr/local/bin/agemon /usr/bin/agemon
       '';
     in {
+      agemon-bin = mkReleaseBin system;
       docker = mkDockerImage system;
       rpm =
         pkgs.runCommand "agemon-${binary.version}-${rpmArch}-rpm" {

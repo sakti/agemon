@@ -57,7 +57,7 @@ jobs:
           "$binary" --version
           bundle="agemon-$RELEASE_TAG-$TARGET"
           mkdir -p "dist/$bundle"
-          cp "$binary" packaging/linux/* "dist/$bundle/"
+          cp "$binary" packaging/linux/agemon.env.example packaging/linux/agemon.service "dist/$bundle/"
           tar -C dist -czf "dist/$bundle.tar.gz" "$bundle"
       - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3
       - name: Build and verify Debian package
@@ -101,5 +101,52 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "Release $RELEASE_TAG already exists"
+            exit 0
+          fi
           sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.deb *.rpm SHA256SUMS
+
+  pin:
+    needs: publish
+    if: ${{ !contains(inputs.tag, '-') }}
+    concurrency:
+      group: nix-pin
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir dist
+      - name: Pin published binaries for Nix
+        shell: bash
+        run: |
+          version=${RELEASE_TAG#v}
+          pins=packaging/linux/release.json
+          # Compare against the latest pins even if main moved after checkout.
+          git pull --rebase origin main
+          current=$(jq -r .version "$pins")
+          if dpkg --compare-versions "$version" lt "${current//-/~}"; then exit 0; fi
+          for arch in aarch64 x86_64; do
+            file="agemon-$RELEASE_TAG-$arch-unknown-linux-musl.tar.gz"
+            hash=$(awk -v file="$file" '$2 == file { print $1 }' dist/SHA256SUMS)
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+            echo "$arch $hash"
+          done | jq -Rn --arg version "$version" '
+            {version: $version, hashes: (reduce inputs as $line
+              ({}; ($line | split(" ")) as [$arch, $hash] | .[$arch] = $hash))}
+          ' > "$pins"
+          git add "$pins"
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: pin Nix binaries for $RELEASE_TAG"
+          git push origin HEAD:main

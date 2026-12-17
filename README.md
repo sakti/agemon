@@ -277,6 +277,18 @@ cargo build --release
 
 ### Using Nix
 
+On x86-64 and ARM64 Linux, install the prebuilt GitHub release without compiling Rust:
+
+```bash
+nix profile install github:sakti/agemon#agemon-bin
+```
+
+The release workflow updates the version and SHA-256 hashes in
+`packaging/linux/release.json` on main after each stable release. A locked flake input
+keeps its pinned binary until you update the input.
+
+The default package builds from source on Linux and macOS:
+
 ```bash
 nix build
 ```
@@ -389,6 +401,12 @@ Add to your flake inputs:
 {
   inputs.agemon.url = "github:sakti/agemon";
 }
+```
+
+To use the prebuilt Linux release with either module, set this option:
+
+```nix
+services.agemon.package = inputs.agemon.packages.${pkgs.stdenv.hostPlatform.system}.agemon-bin;
 ```
 
 ### NixOS (system service)
